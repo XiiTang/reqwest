@@ -174,6 +174,7 @@ struct Config {
     connection_verbose: bool,
     pool_idle_timeout: Option<Duration>,
     pool_max_idle_per_host: usize,
+    pool_max_idle_total: Option<usize>,
     socket_admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
     tcp_keepalive: Option<Duration>,
     tcp_keepalive_interval: Option<Duration>,
@@ -221,6 +222,10 @@ struct Config {
     http2_max_frame_size: Option<u32>,
     #[cfg(feature = "http2")]
     http2_max_header_list_size: Option<u32>,
+    #[cfg(feature = "http2")]
+    http2_discard_informational_responses: bool,
+    #[cfg(feature = "http2")]
+    http2_max_submissions: Option<usize>,
     #[cfg(feature = "http2")]
     http2_keep_alive_interval: Option<Duration>,
     #[cfg(feature = "http2")]
@@ -335,6 +340,7 @@ impl ClientBuilder {
                 connection_verbose: false,
                 pool_idle_timeout: Some(Duration::from_secs(90)),
                 pool_max_idle_per_host: usize::MAX,
+                pool_max_idle_total: None,
                 socket_admission: None,
                 tcp_keepalive: Some(Duration::from_secs(15)),
                 tcp_keepalive_interval: Some(Duration::from_secs(15)),
@@ -382,6 +388,10 @@ impl ClientBuilder {
                 http2_max_frame_size: None,
                 #[cfg(feature = "http2")]
                 http2_max_header_list_size: None,
+                #[cfg(feature = "http2")]
+                http2_discard_informational_responses: false,
+                #[cfg(feature = "http2")]
+                http2_max_submissions: None,
                 #[cfg(feature = "http2")]
                 http2_keep_alive_interval: None,
                 #[cfg(feature = "http2")]
@@ -1005,6 +1015,12 @@ impl ClientBuilder {
             if let Some(http2_max_frame_size) = config.http2_max_frame_size {
                 builder.http2_max_frame_size(http2_max_frame_size);
             }
+            builder.http2_discard_informational_responses(
+                config.http2_discard_informational_responses,
+            );
+            if let Some(max) = config.http2_max_submissions {
+                builder.http2_max_submissions(max);
+            }
             if let Some(http2_max_header_list_size) = config.http2_max_header_list_size {
                 builder.http2_max_header_list_size(http2_max_header_list_size);
             }
@@ -1023,6 +1039,7 @@ impl ClientBuilder {
         builder.pool_timer(hyper_util::rt::TokioTimer::new());
         builder.pool_idle_timeout(config.pool_idle_timeout);
         builder.pool_max_idle_per_host(config.pool_max_idle_per_host);
+        builder.pool_max_idle_total(config.pool_max_idle_total);
 
         if config.http09_responses {
             builder.http09_responses(true);
@@ -1581,6 +1598,12 @@ impl ClientBuilder {
         self
     }
 
+    /// Set the total number of cached senders across connection keys.
+    pub fn pool_max_idle_total(mut self, max: usize) -> ClientBuilder {
+        self.config.pool_max_idle_total = Some(max);
+        self
+    }
+
     /// Send headers as title case instead of lowercase.
     pub fn http1_title_case_headers(mut self) -> ClientBuilder {
         self.config.http1_title_case_headers = true;
@@ -1690,6 +1713,20 @@ impl ClientBuilder {
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_max_frame_size(mut self, sz: impl Into<Option<u32>>) -> ClientBuilder {
         self.config.http2_max_frame_size = sz.into();
+        self
+    }
+
+    /// Discard validated informational heads on HTTP/2 connections.
+    #[cfg(feature = "http2")]
+    pub fn http2_discard_informational_responses(mut self, enabled: bool) -> ClientBuilder {
+        self.config.http2_discard_informational_responses = enabled;
+        self
+    }
+
+    /// Set the local limit for HTTP/2 submissions per physical connection.
+    #[cfg(feature = "http2")]
+    pub fn http2_max_submissions(mut self, max: usize) -> ClientBuilder {
+        self.config.http2_max_submissions = Some(max);
         self
     }
 

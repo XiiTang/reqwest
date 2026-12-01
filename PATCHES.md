@@ -310,3 +310,12 @@ tests, with the consumer patches selecting Boundless's pinned hyper
 `d4d96689`, h2 `f93da546`, hyper-util `ecef514b` and rustls `c07a2f63`. The
 Linux assertions run through Boundless's Linux tests of the pinned revision.
 
+
+## Outbound HTTP native pool and HTTP/2 settings
+
+Forward the optional total pool ceiling and HTTP/2 submission and informational
+response settings to Hyper-util. Upstream exposes per-host idle limits and
+independent HTTP/2 controls. Existing client defaults remain unchanged.
+
+Windows pool rt-2eb444fbb6604330ae6f57694dcbf820 passed 46 Reqwest library
+tests with the selected Hyper-util, Hyper and h2 sources.

@@ -319,3 +319,10 @@ independent HTTP/2 controls. Existing client defaults remain unchanged.
 
 Windows pool rt-2eb444fbb6604330ae6f57694dcbf820 passed 46 Reqwest library
 tests with the selected Hyper-util, Hyper and h2 sources.
+
+
+## Pin the compatible hyper-util interface
+
+Require hyper-util 0.1.21 in both normal and test dependencies. The native
+HTTP connector, selected-connection admission, and proxy regressions use the
+paired Boundless hyper-util release tree.

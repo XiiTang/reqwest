@@ -36,7 +36,9 @@ Origin mTLS inside CONNECT retains its identity and resumption store.
 The hyper-util dependency is fixed at `0.1.21` so Boundless's root Cargo patch cannot
 be bypassed by an ordinary dependency update. Connection retries are controlled
 by `ClientBuilder::retry_canceled_requests`; their default, DNS policy and
-certificate trust retain the upstream behavior.
+certificate trust retain the upstream behavior. hyper-util 0.1.21 encodes a
+SOCKS4 request's empty USERID as its NUL terminator alone, so the
+`socket_ownership` SOCKS4 peer reads that one byte.
 
 Run the synthetic local TLS regression with:
 

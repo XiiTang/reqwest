@@ -137,8 +137,7 @@ async fn socks(io: &mut BoxIo, v5: bool, accept: bool) {
         let mut prefix = [0; 8];
         io.read_exact(&mut prefix).await.unwrap();
         assert_eq!(&prefix[..2], &[4, 1]);
-        // The pinned SOCKS4 encoder writes an empty USERID byte and its terminator.
-        assert_eq!(io.read_u8().await.unwrap(), 0);
+        // An empty USERID is its NUL terminator alone.
         assert_eq!(io.read_u8().await.unwrap(), 0);
         io.write_all(&[0, if accept { 90 } else { 91 }, 0, 0, 0, 0, 0, 0])
             .await

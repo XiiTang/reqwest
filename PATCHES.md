@@ -33,7 +33,7 @@ The proxy config offers no client certificate, uses a separate resumption store,
 retains the server verifier, and serves both HTTP forwarding and HTTPS CONNECT.
 Origin mTLS inside CONNECT retains its identity and resumption store.
 
-The hyper-util dependency is fixed at `0.1.20` so Boundless's root Cargo patch cannot
+The hyper-util dependency is fixed at `0.1.21` so Boundless's root Cargo patch cannot
 be bypassed by an ordinary dependency update. Connection retries are controlled
 by `ClientBuilder::retry_canceled_requests`; their default, DNS policy and
 certificate trust retain the upstream behavior.
@@ -323,6 +323,7 @@ tests with the selected Hyper-util, Hyper and h2 sources.
 
 ## Pin the compatible hyper-util interface
 
-Require hyper-util 0.1.21 in both normal and test dependencies. The native
-HTTP connector, selected-connection admission, and proxy regressions use the
-paired Boundless hyper-util release tree.
+Require hyper-util 0.1.21 in both normal and test dependencies. Run the
+executor, dialer, dialer-info, socket-ownership, selected SOCKS addresses,
+proxy TLS, dispatch-guard and exact-target regressions with the paired
+Boundless h2, Hyper, and hyper-util sources.

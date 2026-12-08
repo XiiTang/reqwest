@@ -63,6 +63,7 @@ async fn http_runs_over_the_dialed_stream_and_ignores_proxies() {
 /// identity, verifying the origin's name, not the dialed peer's.
 #[tokio::test]
 async fn https_runs_tls_with_the_client_identity_over_the_dialed_stream() {
+    #[allow(deprecated)] // rustls 0.23.48: ring lacks post-quantum key exchange
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

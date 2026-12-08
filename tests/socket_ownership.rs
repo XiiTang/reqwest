@@ -80,6 +80,7 @@ fn tls() -> tokio_rustls::TlsAcceptor {
         "channel.invalid".into(),
     ])
     .unwrap();
+    #[allow(deprecated)] // rustls 0.23.48: ring lacks post-quantum key exchange
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

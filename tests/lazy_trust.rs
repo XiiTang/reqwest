@@ -107,6 +107,7 @@ fn trust_unavailable(error: &rustls::Error) -> bool {
 
 #[tokio::test]
 async fn platform_trust_loads_at_the_first_tls_connection() {
+    #[allow(deprecated)] // rustls 0.23.48: ring lacks post-quantum key exchange
     let _ = rustls::crypto::ring::default_provider().install_default();
     // rustls-native-certs reads only these when either is set: an empty file
     // and an empty directory are a host with no usable trust store.

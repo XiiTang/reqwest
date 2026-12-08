@@ -220,6 +220,7 @@ async fn invalid_budget_is_refused_without_sending_a_request() {
 #[cfg(feature = "http2")]
 #[tokio::test]
 async fn origin_tls_preserves_caller_metadata_and_actual_alpn() {
+    #[allow(deprecated)] // rustls 0.23.48: ring lacks post-quantum key exchange
     let _ = rustls::crypto::ring::default_provider().install_default();
     for native in [false, true] {
         #[cfg(not(feature = "__native-tls"))]

@@ -15,6 +15,7 @@ struct Fixture {
     origin: tokio_rustls::TlsAcceptor,
 }
 fn fixture() -> Fixture {
+    #[allow(deprecated)] // rustls 0.23.48: ring lacks post-quantum key exchange
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
     params

@@ -330,17 +330,23 @@ mod tests {
             tokio_native_tls::TlsConnector::from(native_tls_crate::TlsConnector::new().unwrap());
         backend(|lower| hyper_tls::HttpsConnector::from((lower, tls.clone()))).await;
     }
+    /// rustls 0.23.48 deprecates ring's provider for lacking post-quantum key
+    /// exchange; these cases only need a provider, and Boundless keeps ring.
+    #[cfg(feature = "__rustls")]
+    #[allow(deprecated)]
+    fn ring_provider() -> rustls::crypto::CryptoProvider {
+        rustls::crypto::ring::default_provider()
+    }
+
     #[cfg(feature = "__rustls")]
     #[tokio::test]
     async fn rustls_keeps_lower_ready_call_and_its_own_handshake_errors() {
         let tls = std::sync::Arc::new(
-            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(ring_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
         );
         backend(|lower| hyper_rustls::HttpsConnector::from((lower, tls.clone()))).await;
         let mut service = Attributed::new(
@@ -377,13 +383,11 @@ mod tests {
             assert!(request.starts_with(b"CONNECT -invalid.test:443 "));
             socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
         });
-        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
         let client = crate::Client::builder()
             .use_preconfigured_tls(tls)
             .proxy(crate::Proxy::all(format!("http://{proxy}")).unwrap())

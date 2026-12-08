@@ -312,7 +312,7 @@ executor, dialer, dialer-info, socket-ownership, selected SOCKS addresses,
 proxy TLS, dispatch-guard and exact-target regressions with the paired
 Boundless h2, Hyper, and hyper-util sources.
 
-## Tests that depend on a public server
+## Tests that depend on a public server or the network
 
 `tests/badssl.rs` `test_badssl_self_signed` and `test_badssl_modern` connect to
 self-signed.badssl.com and mozilla-modern.badssl.com. With rustls 0.23.48 and
@@ -321,3 +321,14 @@ share first, and those servers sometimes close the handshake ("tls handshake
 eof"); with rustls 0.23.46 they pass. Browsers send the same key share, so this
 is the servers' behaviour, not a regression of these patches. A failure of
 these two tests alone does not block a fork update.
+
+These tests dial 192.0.2.1:81 (TEST-NET-1) and need that connect to stall until
+its connect timeout; where the network ends it another way, the error is not a
+connect timeout. Upstream v0.13.5 fails them the same way on such a host.
+
+- `tests/timeouts.rs` `connect_timeout`: one stalled address must end as a connect timeout.
+- `tests/timeouts.rs` `connect_many_timeout`: two stalled addresses must end as a connect timeout.
+- `tests/timeouts.rs` `connect_many_timeout_succeeds`: the stalled first address must time out so the second, local one answers.
+- `tests/timeouts.rs` `connect_timeout_blocking_request`: the blocking client's stalled connect must end as a timeout.
+- `tests/connector_layers.rs` `non_op_layer_with_timeout`: a stalled connect through a no-op layer must end as a connect timeout.
+- `tests/connector_layers.rs` `with_connect_timeout_layer_never_returning`: a stalled connect under a timeout layer must end as a connect timeout.

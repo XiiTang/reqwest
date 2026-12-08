@@ -32,6 +32,10 @@ pub struct Request {
     extensions: Extensions,
 }
 
+/// The request target's path and query exactly as the caller wrote them.
+#[derive(Clone, Debug)]
+pub(crate) struct ExactTarget(pub(crate) String);
+
 /// A builder to construct the properties of a `Request`.
 ///
 /// To construct a `RequestBuilder`, refer to the `Client` documentation.
@@ -168,7 +172,80 @@ impl Request {
     }
 }
 
+type ConnectionCheck = dyn Fn(&hyper_util::client::legacy::connect::Connected) -> Result<(), crate::error::BoxError> + Send + Sync;
+#[derive(Clone)]
+pub(super) struct ConnectionGuard(pub(super) std::sync::Arc<ConnectionCheck>);
+
 impl RequestBuilder {
+    /// Check authority immediately before this request's head is dispatched,
+    /// after connection, pool and readiness waits. A refusal returns its error
+    /// without sending anything; a proxy's guard for the same request also runs.
+    pub fn dispatch_guard<F, E>(mut self, check: F) -> RequestBuilder
+    where
+        F: Fn() -> Result<(), E> + Send + Sync + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        if let Ok(ref mut req) = self.request {
+            req.extensions_mut()
+                .insert(hyper::ext::RequestGuard::new(check));
+        }
+        self
+    }
+
+    /// Await admission of this request's selected connection before dispatch.
+    /// Refusal is unsent, preserves its source and is never retried. The callback
+    /// runs in the request future; cancellation releases the normal pool lease.
+    /// Requests using it keep dialing in the foreground, without a losing dial.
+    pub fn connection_admission<F, Fut, E>(mut self, admit: F) -> RequestBuilder
+    where
+        F: Fn(hyper_util::client::legacy::connect::Connected) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), E>> + Send + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        if let Ok(ref mut req) = self.request {
+            req.extensions_mut().insert(
+                hyper_util::client::legacy::connect::ConnectionAdmission::new(admit),
+            );
+        }
+        self
+    }
+
+    /// Check this request's selected connection after readiness waits, before
+    /// HTTP dispatch. This check always precedes [`Self::dispatch_guard`],
+    /// independent of builder order; neither guard replaces the other.
+    pub fn connection_guard<F, E>(mut self, check: F) -> RequestBuilder
+    where
+        F: Fn(&hyper_util::client::legacy::connect::Connected) -> Result<(), E> + Send + Sync + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        if let Ok(ref mut req) = self.request {
+            req.extensions_mut().insert(ConnectionGuard(std::sync::Arc::new(move |connected| {
+                check(connected).map_err(Into::into)
+            })));
+        }
+        self
+    }
+
+    /// Send this absolute path and query instead of the URL's normalized and
+    /// percent-encoded ones. Dot segments (`.`, `..` and their percent-encoded
+    /// forms) are sent as written, as an S3 object key requires, and query
+    /// octets the URL parser would percent-encode (`'`, non-ASCII) as a
+    /// forwarding proxy received them. The URL still supplies the scheme and
+    /// authority; the target carries no fragment.
+    pub fn exact_path_and_query(mut self, target: &str) -> RequestBuilder {
+        let valid = target.starts_with('/')
+            && !target.contains('#')
+            && http::uri::PathAndQuery::try_from(target).is_ok();
+        match self.request {
+            Ok(ref mut req) if valid => {
+                req.extensions_mut().insert(ExactTarget(target.to_owned()));
+            }
+            Ok(_) => self.request = Err(crate::error::builder("invalid exact request target")),
+            Err(_) => {}
+        }
+        self
+    }
+
     pub(super) fn new(client: Client, request: crate::Result<Request>) -> RequestBuilder {
         let mut builder = RequestBuilder { client, request };
 

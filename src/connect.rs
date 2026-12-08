@@ -31,6 +31,14 @@ use crate::error::{cast_to_internal_error, BoxError};
 use crate::proxy::{Intercepted, Matcher as ProxyMatcher};
 use sealed::{Conn, Unnameable};
 
+#[path = "connect_error.rs"]
+mod error_context;
+use error_context::{Attributed, AttributedIo};
+pub use error_context::{ConnectError, ConnectStage};
+
+#[cfg(any(feature = "socks", feature = "__tls"))]
+type TcpTransport = hyper_util::client::legacy::connect::OwnedTransport<tokio::net::TcpStream>;
+
 pub(crate) type HttpConnector = hyper_util::client::legacy::connect::HttpConnector<DynResolver>;
 
 #[derive(Clone)]
@@ -67,6 +75,24 @@ pub(crate) type BoxedConnectorService = BoxCloneSyncService<Unnameable, Conn, Bo
 pub(crate) type BoxedConnectorLayer =
     BoxCloneSyncServiceLayer<BoxedConnectorService, Unnameable, Conn, BoxError>;
 
+// An HTTPS proxy must never receive the origin's client certificate.
+#[cfg(feature = "__rustls")]
+#[derive(Debug)]
+struct NoProxyClientAuth;
+#[cfg(feature = "__rustls")]
+impl rustls::client::ResolvesClientCert for NoProxyClientAuth {
+    fn resolve(
+        &self,
+        _: &[&[u8]],
+        _: &[rustls::SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        None
+    }
+    fn has_certs(&self) -> bool {
+        false
+    }
+}
+
 pub(crate) struct ConnectorBuilder {
     inner: Inner,
     proxies: Arc<Vec<ProxyMatcher>>,
@@ -84,6 +110,8 @@ pub(crate) struct ConnectorBuilder {
     unix_socket: Option<Arc<std::path::Path>>,
     #[cfg(target_os = "windows")]
     windows_named_pipe: Option<Arc<std::ffi::OsStr>>,
+    dialer: Option<Dialer>,
+    socket_admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
 }
 
 impl ConnectorBuilder {
@@ -101,13 +129,23 @@ where {
             #[cfg(feature = "__tls")]
             user_agent: self.user_agent,
             simple_timeout: None,
+            connect_budget: self.timeout,
+            #[cfg(feature = "socks")]
+            socks_timeout: self.timeout,
             #[cfg(feature = "socks")]
             resolver: self.resolver.unwrap_or_else(DynResolver::gai),
             #[cfg(unix)]
             unix_socket: self.unix_socket,
             #[cfg(target_os = "windows")]
             windows_named_pipe: self.windows_named_pipe,
+            dialer: self.dialer,
+            socket_admission: self.socket_admission,
         };
+
+        if base_service.dialer.is_some() && !base_service.proxies.is_empty() {
+            base_service.proxies = Default::default();
+            log::trace!("dialer() set, proxies are ignored");
+        }
 
         #[cfg(unix)]
         if base_service.unix_socket.is_some() && !base_service.proxies.is_empty() {
@@ -120,6 +158,7 @@ where {
             log::trace!("windows_named_pipe() set, proxies are ignored");
         }
 
+        let budget_aware = base_service.dialer.as_ref().is_some_and(Dialer::budget_aware);
         if layers.is_empty() {
             // we have no user-provided layers, only use concrete types
             base_service.simple_timeout = self.timeout;
@@ -141,7 +180,7 @@ where {
         // now we handle the concrete stuff - any `connect_timeout`,
         // plus a final map_err layer we can use to cast default tower layer
         // errors to internal errors
-        match self.timeout {
+        match self.timeout.filter(|_| !budget_aware) {
             Some(timeout) => {
                 let service = ServiceBuilder::new()
                     .layer(TimeoutLayer::new(timeout))
@@ -219,6 +258,8 @@ where {
             unix_socket: None,
             #[cfg(target_os = "windows")]
             windows_named_pipe: None,
+            dialer: None,
+            socket_admission: None,
         }
     }
 
@@ -332,6 +373,8 @@ where {
             unix_socket: None,
             #[cfg(target_os = "windows")]
             windows_named_pipe: None,
+            dialer: None,
+            socket_admission: None,
         }
     }
 
@@ -386,6 +429,9 @@ where {
         } else {
             let mut tls_proxy = tls.clone();
             tls_proxy.alpn_protocols.clear();
+            // Proxy authentication is independent of the origin client identity.
+            tls_proxy.client_auth_cert_resolver = Arc::new(NoProxyClientAuth);
+            tls_proxy.resumption = rustls::client::Resumption::default();
             (Arc::new(tls), Arc::new(tls_proxy))
         };
 
@@ -407,6 +453,8 @@ where {
             unix_socket: None,
             #[cfg(target_os = "windows")]
             windows_named_pipe: None,
+            dialer: None,
+            socket_admission: None,
         }
     }
 
@@ -477,6 +525,17 @@ where {
     pub(crate) fn set_windows_named_pipe(&mut self, pipe: Option<Arc<std::ffi::OsStr>>) {
         self.windows_named_pipe = pipe;
     }
+
+    pub(crate) fn set_socket_admission(
+        &mut self,
+        admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
+    ) {
+        self.socket_admission = admission;
+    }
+
+    pub(crate) fn set_dialer(&mut self, dialer: Option<Dialer>) {
+        self.dialer = dialer;
+    }
 }
 
 #[allow(missing_debug_implementations)]
@@ -490,6 +549,7 @@ pub(crate) struct ConnectorService {
     /// This lets us avoid an extra `Box::pin` indirection layer
     /// since `tokio::time::Timeout` is `Unpin`
     simple_timeout: Option<Duration>,
+    connect_budget: Option<Duration>,
     #[cfg(feature = "__tls")]
     nodelay: bool,
     #[cfg(feature = "__tls")]
@@ -498,11 +558,16 @@ pub(crate) struct ConnectorService {
     user_agent: Option<HeaderValue>,
     #[cfg(feature = "socks")]
     resolver: DynResolver,
+    #[cfg(feature = "socks")]
+    socks_timeout: Option<Duration>,
     /// If set, this always takes priority over TCP.
     #[cfg(unix)]
     unix_socket: Option<Arc<std::path::Path>>,
     #[cfg(target_os = "windows")]
     windows_named_pipe: Option<Arc<std::ffi::OsStr>>,
+    /// If set, this takes priority over every other transport.
+    dialer: Option<Dialer>,
+    socket_admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
 }
 
 #[derive(Clone)]
@@ -536,6 +601,15 @@ impl Inner {
 impl ConnectorService {
     #[cfg(feature = "socks")]
     async fn connect_socks(mut self, dst: Uri, proxy: Intercepted) -> Result<Conn, BoxError> {
+        let proxy_uri = proxy.uri().clone();
+        let attribute = |error: socks::SocksProxyError| {
+            let (stage, proxy) = if matches!(error, socks::SocksProxyError::SocksLocalResolve(_)) {
+                (ConnectStage::TargetDns, None)
+            } else {
+                (ConnectStage::Socks, Some(proxy_uri.clone()))
+            };
+            ConnectError::wrap(stage, proxy, error.into())
+        };
         let dns = match proxy.uri().scheme_str() {
             Some("socks4") | Some("socks5") => socks::DnsResolve::Local,
             Some("socks4a") | Some("socks5h") => socks::DnsResolve::Proxy,
@@ -549,11 +623,23 @@ impl ConnectorService {
             Inner::NativeTls(http, tls) => {
                 if dst.scheme() == Some(&Scheme::HTTPS) {
                     let host = dst.host().ok_or("no host in url")?.to_string();
-                    let conn = socks::connect(proxy, dst, dns, &self.resolver, http).await?;
+                    let conn = socks::connect(
+                        proxy,
+                        dst,
+                        dns,
+                        &self.resolver,
+                        http,
+                        self.socks_timeout,
+                        self.socket_admission.clone(),
+                    )
+                    .await
+                    .map_err(&attribute)?;
                     let conn = TokioIo::new(conn);
                     let conn = TokioIo::new(conn);
                     let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
-                    let io = tls_connector.connect(&host, conn).await?;
+                    let io = tls_connector.connect(&host, conn).await.map_err(|error| {
+                        ConnectError::wrap(ConnectStage::TlsSetup, None, error.into())
+                    })?;
                     let io = TokioIo::new(io);
                     return Ok(Conn {
                         inner: self.verbose.wrap(NativeTlsConn { inner: io }),
@@ -570,15 +656,29 @@ impl ConnectorService {
 
                     let tls = tls.clone();
                     let host = dst.host().ok_or("no host in url")?.to_string();
-                    let conn = socks::connect(proxy, dst, dns, &self.resolver, http).await?;
+                    let conn = socks::connect(
+                        proxy,
+                        dst,
+                        dns,
+                        &self.resolver,
+                        http,
+                        self.socks_timeout,
+                        self.socket_admission.clone(),
+                    )
+                    .await
+                    .map_err(&attribute)?;
                     let conn = TokioIo::new(conn);
                     let conn = TokioIo::new(conn);
                     let server_name =
-                        rustls_pki_types::ServerName::try_from(host.as_str().to_owned())
-                            .map_err(|_| "Invalid Server Name")?;
+                        rustls_pki_types::ServerName::try_from(host.as_str().to_owned()).map_err(
+                            |error| ConnectError::wrap(ConnectStage::TlsSetup, None, error.into()),
+                        )?;
                     let io = RustlsConnector::from(tls)
                         .connect(server_name, conn)
-                        .await?;
+                        .await
+                        .map_err(|error| {
+                            ConnectError::wrap(ConnectStage::TlsSetup, None, error.into())
+                        })?;
                     let io = TokioIo::new(io);
                     return Ok(Conn {
                         inner: self.verbose.wrap(RustlsTlsConn { inner: io }),
@@ -589,7 +689,17 @@ impl ConnectorService {
             }
             #[cfg(not(feature = "__tls"))]
             Inner::Http(http) => {
-                let conn = socks::connect(proxy, dst, dns, &self.resolver, http).await?;
+                let conn = socks::connect(
+                    proxy,
+                    dst,
+                    dns,
+                    &self.resolver,
+                    http,
+                    self.socks_timeout,
+                    self.socket_admission.clone(),
+                )
+                .await
+                .map_err(&attribute)?;
                 return Ok(Conn {
                     inner: self.verbose.wrap(TokioIo::new(conn)),
                     is_proxy: false,
@@ -600,21 +710,33 @@ impl ConnectorService {
 
         let resolver = &self.resolver;
         let http = self.inner.get_http_connector();
-        socks::connect(proxy, dst, dns, resolver, http)
-            .await
-            .map(|tcp| Conn {
-                inner: self.verbose.wrap(TokioIo::new(tcp)),
-                is_proxy: false,
-                tls_info: false,
-            })
-            .map_err(Into::into)
+        socks::connect(
+            proxy,
+            dst,
+            dns,
+            resolver,
+            http,
+            self.socks_timeout,
+            self.socket_admission.clone(),
+        )
+        .await
+        .map(|tcp| Conn {
+            inner: self.verbose.wrap(TokioIo::new(tcp)),
+            is_proxy: false,
+            tls_info: false,
+        })
+        .map_err(attribute)
     }
 
     async fn connect_with_maybe_proxy(self, dst: Uri, is_proxy: bool) -> Result<Conn, BoxError> {
+        let proxy = is_proxy.then(|| dst.clone());
         match self.inner {
             #[cfg(not(feature = "__tls"))]
-            Inner::Http(mut http) => {
-                let io = http.call(dst).await?;
+            Inner::Http(http) => {
+                let mut http = http.with_socket_admission(self.socket_admission.clone());
+                let io = http.call(dst).await.map_err(|error| {
+                    ConnectError::wrap(ConnectStage::Dial, proxy.clone(), error.into())
+                })?;
                 Ok(Conn {
                     inner: self.verbose.wrap(io),
                     is_proxy,
@@ -633,7 +755,15 @@ impl ConnectorService {
                 }
 
                 let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
-                let mut http = hyper_tls::HttpsConnector::from((http, tls_connector));
+                let http = hyper_tls::HttpsConnector::from((
+                    Attributed::new(
+                        http.with_socket_admission(self.socket_admission.clone()),
+                        ConnectStage::Dial,
+                        proxy.clone(),
+                    ),
+                    tls_connector,
+                ));
+                let mut http = Attributed::new(http, ConnectStage::TlsSetup, proxy.clone());
                 let io = http.call(dst).await?;
 
                 if let hyper_tls::MaybeHttpsStream::Https(stream) = io {
@@ -645,10 +775,15 @@ impl ConnectorService {
                             .get_ref()
                             .inner()
                             .inner()
+                            .get_ref()
                             .set_nodelay(false)?;
                     }
                     Ok(Conn {
-                        inner: self.verbose.wrap(NativeTlsConn { inner: stream }),
+                        inner: self.verbose.wrap(AttributedIo::new(
+                            NativeTlsConn { inner: stream },
+                            proxy.clone(),
+                            true,
+                        )),
                         is_proxy,
                         tls_info: self.tls_info,
                     })
@@ -661,8 +796,13 @@ impl ConnectorService {
                 }
             }
             #[cfg(feature = "__rustls")]
-            Inner::RustlsTls { http, tls, .. } => {
-                let mut http = http;
+            Inner::RustlsTls {
+                http,
+                tls,
+                tls_proxy,
+            } => {
+                let mut http = http.clone();
+                let tls = if is_proxy { tls_proxy } else { tls };
 
                 // Disable Nagle's algorithm for TLS handshake
                 //
@@ -671,16 +811,28 @@ impl ConnectorService {
                     http.set_nodelay(true);
                 }
 
-                let mut http = hyper_rustls::HttpsConnector::from((http, tls));
+                let http = hyper_rustls::HttpsConnector::from((
+                    Attributed::new(
+                        http.with_socket_admission(self.socket_admission.clone()),
+                        ConnectStage::Dial,
+                        proxy.clone(),
+                    ),
+                    tls.clone(),
+                ));
+                let mut http = Attributed::new(http, ConnectStage::TlsSetup, proxy.clone());
                 let io = http.call(dst).await?;
 
                 if let hyper_rustls::MaybeHttpsStream::Https(stream) = io {
                     if !self.nodelay {
                         let (io, _) = stream.inner().get_ref();
-                        io.inner().inner().set_nodelay(false)?;
+                        io.inner().inner().get_ref().set_nodelay(false)?;
                     }
                     Ok(Conn {
-                        inner: self.verbose.wrap(RustlsTlsConn { inner: stream }),
+                        inner: self.verbose.wrap(AttributedIo::new(
+                            RustlsTlsConn { inner: stream },
+                            proxy.clone(),
+                            true,
+                        )),
                         is_proxy,
                         tls_info: self.tls_info,
                     })
@@ -780,6 +932,108 @@ impl ConnectorService {
         }
     }
 
+    /// Connect over the byte stream a caller's dialer opens, with the same TLS
+    /// and HTTP as a TCP connection.
+    async fn connect_dialed(self, dst: Uri) -> Result<Conn, BoxError> {
+        let dialer = self
+            .dialer
+            .clone()
+            .expect("connect dialed must have a dialer");
+        let Dialer::Plain(dial) = dialer else {
+            unreachable!("budget-aware dialers use connect_dialed_with_info");
+        };
+        let svc = tower::service_fn(move |dst: Uri| {
+            let dialing = dial(dst);
+            async move { dialing.await.map(TokioIo::new) }
+        });
+        self.connect_dialed_over(dst, svc, false).await
+    }
+
+    async fn connect_dialed_with_info(self, dst: Uri) -> Result<Conn, BoxError> {
+        let Some(Dialer::WithInfo(dial)) = &self.dialer else {
+            unreachable!("only budget-aware dialers enter this path");
+        };
+        // Caller acquisition is outside the transport timeout. Only its returned
+        // remainder bounds our existing origin TLS path, including a zero budget.
+        let (stream, remaining) = dial(dst.clone(), self.connect_budget)
+            .await
+            .map_err(|error| ConnectError::wrap(ConnectStage::Dial, None, Box::new(error)))?;
+        let is_proxy = stream.is_proxy;
+        let mut stream = Some(stream);
+        let svc = tower::service_fn(move |_: Uri| {
+            std::future::ready(Ok::<_, io::Error>(TokioIo::new(
+                stream.take().expect("TLS connector calls supplied stream once"),
+            )))
+        });
+        with_timeout(self.connect_dialed_over(dst, svc, is_proxy), remaining).await
+    }
+
+    async fn connect_dialed_over<S>(self, dst: Uri, svc: S, is_proxy: bool) -> Result<Conn, BoxError>
+    where
+        S: Service<Uri, Response = TokioIo<Dialed>, Error = io::Error> + Send + 'static,
+        S::Future: Send + 'static,
+    {
+        match self.inner {
+            #[cfg(not(feature = "__tls"))]
+            Inner::Http(..) => {
+                let mut svc = svc;
+                let io = svc.call(dst).await?;
+                Ok(Conn {
+                    inner: self.verbose.wrap(io),
+                    is_proxy,
+                    tls_info: false,
+                })
+            }
+            #[cfg(feature = "__native-tls")]
+            Inner::NativeTls(_, tls) => {
+                let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
+                let http = hyper_tls::HttpsConnector::from((
+                    Attributed::new(svc, ConnectStage::Dial, None),
+                    tls_connector,
+                ));
+                let mut http = Attributed::new(http, ConnectStage::TlsSetup, None);
+                let io = http.call(dst).await?;
+
+                if let hyper_tls::MaybeHttpsStream::Https(stream) = io {
+                    Ok(Conn {
+                        inner: self.verbose.wrap(NativeTlsConn { inner: stream }),
+                        is_proxy,
+                        tls_info: self.tls_info,
+                    })
+                } else {
+                    Ok(Conn {
+                        inner: self.verbose.wrap(io),
+                        is_proxy,
+                        tls_info: false,
+                    })
+                }
+            }
+            #[cfg(feature = "__rustls")]
+            Inner::RustlsTls { tls, .. } => {
+                let http = hyper_rustls::HttpsConnector::from((
+                    Attributed::new(svc, ConnectStage::Dial, None),
+                    tls.clone(),
+                ));
+                let mut http = Attributed::new(http, ConnectStage::TlsSetup, None);
+                let io = http.call(dst).await?;
+
+                if let hyper_rustls::MaybeHttpsStream::Https(stream) = io {
+                    Ok(Conn {
+                        inner: self.verbose.wrap(RustlsTlsConn { inner: stream }),
+                        is_proxy,
+                        tls_info: self.tls_info,
+                    })
+                } else {
+                    Ok(Conn {
+                        inner: self.verbose.wrap(io),
+                        is_proxy,
+                        tls_info: false,
+                    })
+                }
+            }
+        }
+    }
+
     async fn connect_via_proxy(self, dst: Uri, proxy: Intercepted) -> Result<Conn, BoxError> {
         log::debug!("proxy({proxy:?}) intercepts '{:?}'", dst.host());
 
@@ -804,11 +1058,30 @@ impl ConnectorService {
                 if dst.scheme() == Some(&Scheme::HTTPS) {
                     log::trace!("tunneling HTTPS over proxy");
                     let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
+                    let inner = hyper_tls::HttpsConnector::from((
+                        Attributed::new(
+                            http.clone()
+                                .with_socket_admission(self.socket_admission.clone()),
+                            ConnectStage::Dial,
+                            Some(proxy_dst.clone()),
+                        ),
+                        tls_connector.clone(),
+                    ));
                     let inner =
-                        hyper_tls::HttpsConnector::from((http.clone(), tls_connector.clone()));
+                        Attributed::new(inner, ConnectStage::TlsSetup, Some(proxy_dst.clone()));
+                    let proxy_context = proxy_dst.clone();
+                    let inner = tower::ServiceExt::map_response(inner, move |io| {
+                        AttributedIo::new(
+                            io,
+                            Some(proxy_context.clone()),
+                            proxy_context.scheme() == Some(&Scheme::HTTPS),
+                        )
+                    });
                     // TODO: we could cache constructing this
-                    let mut tunnel =
-                        hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_dst, inner);
+                    let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(
+                        proxy_dst.clone(),
+                        inner,
+                    );
                     if let Some(auth) = auth {
                         tunnel = tunnel.with_auth(auth);
                     }
@@ -823,11 +1096,20 @@ impl ConnectorService {
                     }
                     // We don't wrap this again in an HttpsConnector since that uses Maybe,
                     // and we know this is definitely HTTPS.
-                    let tunneled = tunnel.call(dst.clone()).await?;
+                    let tunneled = tunnel.call(dst.clone()).await.map_err(|error| {
+                        ConnectError::wrap(
+                            ConnectStage::HttpConnect,
+                            Some(proxy_dst.clone()),
+                            error.into(),
+                        )
+                    })?;
                     let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
                     let io = tls_connector
                         .connect(dst.host().ok_or("no host in url")?, TokioIo::new(tunneled))
-                        .await?;
+                        .await
+                        .map_err(|error| {
+                            ConnectError::wrap(ConnectStage::TlsSetup, None, error.into())
+                        })?;
                     return Ok(Conn {
                         inner: self.verbose.wrap(NativeTlsConn {
                             inner: TokioIo::new(io),
@@ -849,11 +1131,28 @@ impl ConnectorService {
                     use tokio_rustls::TlsConnector as RustlsConnector;
 
                     log::trace!("tunneling HTTPS over proxy");
-                    let http = http.clone();
-                    let inner = hyper_rustls::HttpsConnector::from((http, tls_proxy.clone()));
+                    let http = http
+                        .clone()
+                        .with_socket_admission(self.socket_admission.clone());
+                    let inner = hyper_rustls::HttpsConnector::from((
+                        Attributed::new(http, ConnectStage::Dial, Some(proxy_dst.clone())),
+                        tls_proxy.clone(),
+                    ));
+                    let inner =
+                        Attributed::new(inner, ConnectStage::TlsSetup, Some(proxy_dst.clone()));
+                    let proxy_context = proxy_dst.clone();
+                    let inner = tower::ServiceExt::map_response(inner, move |io| {
+                        AttributedIo::new(
+                            io,
+                            Some(proxy_context.clone()),
+                            proxy_context.scheme() == Some(&Scheme::HTTPS),
+                        )
+                    });
                     // TODO: we could cache constructing this
-                    let mut tunnel =
-                        hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_dst, inner);
+                    let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(
+                        proxy_dst.clone(),
+                        inner,
+                    );
                     if let Some(auth) = auth {
                         tunnel = tunnel.with_auth(auth);
                     }
@@ -867,13 +1166,24 @@ impl ConnectorService {
                     }
                     // We don't wrap this again in an HttpsConnector since that uses Maybe,
                     // and we know this is definitely HTTPS.
-                    let tunneled = tunnel.call(dst.clone()).await?;
+                    let tunneled = tunnel.call(dst.clone()).await.map_err(|error| {
+                        ConnectError::wrap(
+                            ConnectStage::HttpConnect,
+                            Some(proxy_dst.clone()),
+                            error.into(),
+                        )
+                    })?;
                     let host = dst.host().ok_or("no host in url")?.to_string();
-                    let server_name = ServerName::try_from(host.as_str().to_owned())
-                        .map_err(|_| "Invalid Server Name")?;
+                    let server_name =
+                        ServerName::try_from(host.as_str().to_owned()).map_err(|error| {
+                            ConnectError::wrap(ConnectStage::TlsSetup, None, error.into())
+                        })?;
                     let io = RustlsConnector::from(tls.clone())
                         .connect(server_name, TokioIo::new(tunneled))
-                        .await?;
+                        .await
+                        .map_err(|error| {
+                            ConnectError::wrap(ConnectStage::TlsSetup, None, error.into())
+                        })?;
 
                     return Ok(Conn {
                         inner: self.verbose.wrap(RustlsTlsConn {
@@ -929,6 +1239,14 @@ impl Service<Uri> for ConnectorService {
         log::debug!("starting new connection '{:?}'", dst.host());
         let timeout = self.simple_timeout;
 
+        // A caller's dialer replaces TCP and skips proxies.
+        if let Some(dialer) = &self.dialer {
+            if dialer.budget_aware() {
+                return Box::pin(self.clone().connect_dialed_with_info(dst));
+            }
+            return Box::pin(with_timeout(self.clone().connect_dialed(dst), timeout));
+        }
+
         // Local transports (UDS, Windows Named Pipes) skip proxies
         #[cfg(any(unix, target_os = "windows"))]
         if self.should_use_local_transport() {
@@ -969,14 +1287,14 @@ impl<T: TlsInfoFactory> TlsInfoFactory for TokioIo<T> {
 // ===== TcpStream =====
 
 #[cfg(feature = "__tls")]
-impl TlsInfoFactory for tokio::net::TcpStream {
+impl TlsInfoFactory for TcpTransport {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
         None
     }
 }
 
 #[cfg(feature = "__native-tls")]
-impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<tokio::net::TcpStream>>> {
+impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<TcpTransport>>> {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
         let peer_certificate = self
             .get_ref()
@@ -993,9 +1311,7 @@ impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<tokio::net::
 
 #[cfg(feature = "__native-tls")]
 impl TlsInfoFactory
-    for tokio_native_tls::TlsStream<
-        TokioIo<hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>>,
-    >
+    for tokio_native_tls::TlsStream<TokioIo<hyper_tls::MaybeHttpsStream<TokioIo<TcpTransport>>>>
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
         let peer_certificate = self
@@ -1012,7 +1328,7 @@ impl TlsInfoFactory
 }
 
 #[cfg(feature = "__native-tls")]
-impl TlsInfoFactory for hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>> {
+impl TlsInfoFactory for hyper_tls::MaybeHttpsStream<TokioIo<TcpTransport>> {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
         match self {
             hyper_tls::MaybeHttpsStream::Https(tls) => tls.tls_info(),
@@ -1022,7 +1338,7 @@ impl TlsInfoFactory for hyper_tls::MaybeHttpsStream<TokioIo<tokio::net::TcpStrea
 }
 
 #[cfg(feature = "__rustls")]
-impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::net::TcpStream>>> {
+impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<TcpTransport>>> {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
         let conn = &self.get_ref().1;
         let peer_certificate = conn
@@ -1042,7 +1358,7 @@ impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::n
 #[cfg(feature = "__rustls")]
 impl TlsInfoFactory
     for tokio_rustls::client::TlsStream<
-        TokioIo<hyper_rustls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>>,
+        TokioIo<hyper_rustls::MaybeHttpsStream<TokioIo<TcpTransport>>>,
     >
 {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
@@ -1062,7 +1378,211 @@ impl TlsInfoFactory
 }
 
 #[cfg(feature = "__rustls")]
-impl TlsInfoFactory for hyper_rustls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>> {
+impl TlsInfoFactory for hyper_rustls::MaybeHttpsStream<TokioIo<TcpTransport>> {
+    fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+        match self {
+            hyper_rustls::MaybeHttpsStream::Https(tls) => tls.tls_info(),
+            hyper_rustls::MaybeHttpsStream::Http(_) => None,
+        }
+    }
+}
+
+#[cfg(feature = "__native-tls")]
+impl<T: Read + Write + Unpin> TlsInfoFactory
+    for tokio_native_tls::TlsStream<TokioIo<AttributedIo<T>>>
+{
+    fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+        let peer_certificate = self
+            .get_ref()
+            .peer_certificate()
+            .ok()
+            .flatten()
+            .and_then(|c| c.to_der().ok());
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
+    }
+}
+#[cfg(feature = "__rustls")]
+impl<T> TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<AttributedIo<T>>> {
+    fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|c| c.to_vec());
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
+    }
+}
+
+// ===== Dialed =====
+
+type DialFuture = Pin<Box<dyn Future<Output = io::Result<Dialed>> + Send>>;
+type InfoDialFuture = Pin<Box<dyn Future<Output = io::Result<(Dialed, Option<Duration>)>> + Send>>;
+type InfoDial = dyn Fn(Uri, Option<Duration>) -> InfoDialFuture + Send + Sync;
+
+/// A caller-supplied source of connection byte streams.
+#[derive(Clone)]
+pub(crate) enum Dialer {
+    Plain(Arc<dyn Fn(Uri) -> DialFuture + Send + Sync>),
+    WithInfo(Arc<InfoDial>),
+}
+
+impl Dialer {
+    fn budget_aware(&self) -> bool {
+        matches!(self, Self::WithInfo(_))
+    }
+
+    pub(crate) fn new<F, Fut, S>(dial: F) -> Self
+    where
+        F: Fn(Uri) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<S>> + Send + 'static,
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::Plain(Arc::new(move |dst| {
+            let dialing = dial(dst);
+            Box::pin(async move {
+                let stream = dialing.await?;
+                Ok(Dialed {
+                    io: sync_wrapper::SyncWrapper::new(Box::new(stream)),
+                    is_proxy: false,
+                    metadata: Arc::new(Connected::new),
+                })
+            })
+        }))
+    }
+
+    pub(crate) fn with_info<F, Fut, S, T>(dial: F) -> Self
+    where
+        F: Fn(Uri, Option<Duration>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<(S, bool, T, Option<Duration>)>> + Send + 'static,
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+        T: Clone + Send + Sync + 'static,
+    {
+        Self::WithInfo(Arc::new(move |dst, budget| {
+            let dialing = dial(dst, budget);
+            Box::pin(async move {
+                let (stream, is_proxy, facts, remaining) = dialing.await?;
+                if !match (budget, remaining) {
+                    (Some(input), Some(left)) => left <= input,
+                    (None, None) => true,
+                    _ => false,
+                } {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "dialer returned an invalid connect budget"));
+                }
+                Ok((Dialed {
+                    io: sync_wrapper::SyncWrapper::new(Box::new(stream)),
+                    is_proxy,
+                    metadata: Arc::new(move || Connected::new().proxy(is_proxy).extra(facts.clone())),
+                }, remaining))
+            })
+        }))
+    }
+}
+
+trait DialedIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> DialedIo for T {}
+
+/// A byte stream a caller's dialer opened. Only `&mut` reaches it, so a
+/// stream that is `Send` but not `Sync` can back a pooled connection.
+pub(crate) struct Dialed {
+    io: sync_wrapper::SyncWrapper<Box<dyn DialedIo>>,
+    is_proxy: bool,
+    metadata: Arc<dyn Fn() -> Connected + Send + Sync>,
+}
+
+impl tokio::io::AsyncRead for Dialed {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(self.get_mut().io.get_mut()).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Dialed {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(self.get_mut().io.get_mut()).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.get_mut().io.get_mut()).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self.get_mut().io.get_mut()).poll_shutdown(cx)
+    }
+}
+
+impl Connection for Dialed {
+    fn connected(&self) -> Connected {
+        (self.metadata)()
+    }
+}
+
+#[cfg(feature = "__tls")]
+impl TlsInfoFactory for Dialed {
+    fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+        None
+    }
+}
+
+#[cfg(feature = "__native-tls")]
+impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<Dialed>>> {
+    fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+        let peer_certificate = self
+            .get_ref()
+            .peer_certificate()
+            .ok()
+            .flatten()
+            .and_then(|c| c.to_der().ok());
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version: None,
+        })
+    }
+}
+
+#[cfg(feature = "__native-tls")]
+impl TlsInfoFactory for hyper_tls::MaybeHttpsStream<TokioIo<Dialed>> {
+    fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+        match self {
+            hyper_tls::MaybeHttpsStream::Https(tls) => tls.tls_info(),
+            hyper_tls::MaybeHttpsStream::Http(_) => None,
+        }
+    }
+}
+
+#[cfg(feature = "__rustls")]
+impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<Dialed>>> {
+    fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+        let conn = &self.get_ref().1;
+        let peer_certificate = conn
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|c| c.to_vec());
+        let version = conn
+            .protocol_version()
+            .and_then(crate::tls::Version::from_rustls);
+        Some(crate::tls::TlsInfo {
+            peer_certificate,
+            version,
+        })
+    }
+}
+
+#[cfg(feature = "__rustls")]
+impl TlsInfoFactory for hyper_rustls::MaybeHttpsStream<TokioIo<Dialed>> {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
         match self {
             hyper_rustls::MaybeHttpsStream::Https(tls) => tls.tls_info(),
@@ -1502,6 +2022,7 @@ pub(crate) type Connecting = Pin<Box<dyn Future<Output = Result<Conn, BoxError>>
 
 #[cfg(feature = "__native-tls")]
 mod native_tls_conn {
+    use super::TcpTransport as TcpStream;
     use super::TlsInfoFactory;
     use hyper::rt::{Read, ReadBufCursor, Write};
     use hyper_tls::MaybeHttpsStream;
@@ -1514,7 +2035,6 @@ mod native_tls_conn {
         task::{Context, Poll},
     };
     use tokio::io::{AsyncRead, AsyncWrite};
-    use tokio::net::TcpStream;
     use tokio_native_tls::TlsStream;
 
     pin_project! {
@@ -1544,6 +2064,28 @@ mod native_tls_conn {
     }
 
     impl Connection for NativeTlsConn<TokioIo<MaybeHttpsStream<TokioIo<TcpStream>>>> {
+        fn connected(&self) -> Connected {
+            let connected = self
+                .inner
+                .inner()
+                .get_ref()
+                .get_ref()
+                .get_ref()
+                .inner()
+                .connected();
+            #[cfg(feature = "__native-tls-alpn")]
+            match self.inner.inner().get_ref().negotiated_alpn().ok() {
+                Some(Some(alpn_protocol)) if alpn_protocol == b"h2" => connected.negotiated_h2(),
+                _ => connected,
+            }
+            #[cfg(not(feature = "__native-tls-alpn"))]
+            connected
+        }
+    }
+
+    impl<T: Read + Write + Connection + Unpin> Connection
+        for NativeTlsConn<TokioIo<super::AttributedIo<T>>>
+    {
         fn connected(&self) -> Connected {
             let connected = self
                 .inner
@@ -1625,6 +2167,19 @@ mod native_tls_conn {
         }
     }
 
+    impl Connection for NativeTlsConn<TokioIo<TokioIo<super::Dialed>>> {
+        fn connected(&self) -> Connected {
+            let connected = self.inner.inner().get_ref().get_ref().get_ref().inner().connected();
+            #[cfg(feature = "__native-tls-alpn")]
+            match self.inner.inner().get_ref().negotiated_alpn().ok() {
+                Some(Some(alpn_protocol)) if alpn_protocol == b"h2" => connected.negotiated_h2(),
+                _ => connected,
+            }
+            #[cfg(not(feature = "__native-tls-alpn"))]
+            connected
+        }
+    }
+
     impl<T: AsyncRead + AsyncWrite + Unpin> Read for NativeTlsConn<T> {
         fn poll_read(
             self: Pin<&mut Self>,
@@ -1688,6 +2243,7 @@ mod native_tls_conn {
 
 #[cfg(feature = "__rustls")]
 mod rustls_tls_conn {
+    use super::TcpTransport as TcpStream;
     use super::TlsInfoFactory;
     use hyper::rt::{Read, ReadBufCursor, Write};
     use hyper_rustls::MaybeHttpsStream;
@@ -1700,7 +2256,6 @@ mod rustls_tls_conn {
         task::{Context, Poll},
     };
     use tokio::io::{AsyncRead, AsyncWrite};
-    use tokio::net::TcpStream;
     use tokio_rustls::client::TlsStream;
 
     pin_project! {
@@ -1725,6 +2280,24 @@ mod rustls_tls_conn {
         }
     }
     impl Connection for RustlsTlsConn<TokioIo<MaybeHttpsStream<TokioIo<TcpStream>>>> {
+        fn connected(&self) -> Connected {
+            if self.inner.inner().get_ref().1.alpn_protocol() == Some(b"h2") {
+                self.inner
+                    .inner()
+                    .get_ref()
+                    .0
+                    .inner()
+                    .connected()
+                    .negotiated_h2()
+            } else {
+                self.inner.inner().get_ref().0.inner().connected()
+            }
+        }
+    }
+
+    impl<T: Read + Write + Connection + Unpin> Connection
+        for RustlsTlsConn<TokioIo<super::AttributedIo<T>>>
+    {
         fn connected(&self) -> Connected {
             if self.inner.inner().get_ref().1.alpn_protocol() == Some(b"h2") {
                 self.inner
@@ -1814,6 +2387,22 @@ mod rustls_tls_conn {
         }
     }
 
+    impl Connection for RustlsTlsConn<TokioIo<TokioIo<super::Dialed>>> {
+        fn connected(&self) -> Connected {
+            if self.inner.inner().get_ref().1.alpn_protocol() == Some(b"h2") {
+                self.inner
+                    .inner()
+                    .get_ref()
+                    .0
+                    .inner()
+                    .connected()
+                    .negotiated_h2()
+            } else {
+                self.inner.inner().get_ref().0.inner().connected()
+            }
+        }
+    }
+
     impl<T: AsyncRead + AsyncWrite + Unpin> Read for RustlsTlsConn<T> {
         fn poll_read(
             self: Pin<&mut Self>,
@@ -1878,10 +2467,10 @@ mod rustls_tls_conn {
 mod socks {
     use tower_service::Service;
 
+    use super::TcpTransport as TcpStream;
     use http::uri::Scheme;
     use http::Uri;
     use hyper_util::client::legacy::connect::proxy::{SocksV4, SocksV5};
-    use tokio::net::TcpStream;
 
     use super::BoxError;
     use crate::proxy::Intercepted;
@@ -1904,64 +2493,138 @@ mod socks {
         dns_mode: DnsResolve,
         resolver: &crate::dns::DynResolver,
         http_connector: &mut crate::connect::HttpConnector,
+        timeout: Option<std::time::Duration>,
+        admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
     ) -> Result<TcpStream, SocksProxyError> {
+        let started = tokio::time::Instant::now();
         let https = dst.scheme() == Some(&Scheme::HTTPS);
         let original_host = dst.host().ok_or(SocksProxyError::SocksNoHostInUrl)?;
-        let mut host = original_host.to_owned();
-        let port = match dst.port() {
-            Some(p) => p.as_u16(),
-            None if https => 443u16,
-            _ => 80u16,
+        let port = dst.port_u16().unwrap_or(if https { 443 } else { 80 });
+        let mut resolved;
+        let targets = match dns_mode {
+            DnsResolve::Proxy => vec![original_host.to_owned()],
+            DnsResolve::Local => {
+                let mut targets = Vec::new();
+                resolved = resolver
+                    .http_resolve(&dst)
+                    .await
+                    .map_err(SocksProxyError::SocksLocalResolve)?;
+                for address in resolved.by_ref() {
+                    if proxy.uri().scheme_str() == Some("socks4") && address.is_ipv6() {
+                        continue;
+                    }
+                    let host = if address.is_ipv6() {
+                        format!("[{}]", address.ip())
+                    } else {
+                        address.ip().to_string()
+                    };
+                    if !targets.contains(&host) {
+                        targets.push(host);
+                    }
+                }
+                if targets.is_empty() {
+                    return Err(SocksProxyError::SocksLocalResolve(
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "SOCKS local DNS returned no supported addresses",
+                        )
+                        .into(),
+                    ));
+                }
+                targets
+            }
         };
-
-        if let DnsResolve::Local = dns_mode {
-            let maybe_new_target = resolver
-                .http_resolve(&dst)
-                .await
-                .map_err(SocksProxyError::SocksLocalResolve)?
-                .next();
-            if let Some(new_target) = maybe_new_target {
-                log::trace!("socks local dns resolved {new_target:?}");
-                // If the resolved IP is IPv6, wrap it in brackets for URI formatting
-                let ip = new_target.ip();
-                if ip.is_ipv6() {
-                    host = format!("[{}]", ip);
-                } else {
-                    host = ip.to_string();
+        let count = targets.len();
+        let mut last = None;
+        for (index, host) in targets.into_iter().enumerate() {
+            // Only a configured timeout is shared among the addresses; without
+            // one, an attempt has no bound of its own.
+            let budget = timeout
+                .map(|limit| limit.saturating_sub(started.elapsed()) / (count - index) as u32);
+            let uri = format!(
+                "{}://{}:{}",
+                if https { "https" } else { "http" },
+                host,
+                port
+            )
+            .parse::<Uri>()
+            .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
+            if count == 1 {
+                return connect_target(&proxy, uri, http_connector, admission.clone()).await;
+            }
+            let Some(budget) = budget else {
+                match connect_target(&proxy, uri, http_connector, admission.clone()).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) if crate::error::is_admission_refusal(&error) => return Err(error),
+                    Err(error) => {
+                        last = Some(error);
+                        continue;
+                    }
+                }
+            };
+            match tokio::time::timeout(
+                budget,
+                connect_target(&proxy, uri, http_connector, admission.clone()),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(error)) if crate::error::is_admission_refusal(&error) => return Err(error),
+                Ok(Err(error)) => last = Some(error),
+                Err(_) => {
+                    last = Some(SocksProxyError::SocksConnect(
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "SOCKS address attempt timed out",
+                        )
+                        .into(),
+                    ))
                 }
             }
         }
+        Err(last.expect("nonempty SOCKS target list"))
+    }
 
-        let proxy_uri = proxy.uri().clone();
-        // Build a Uri for the destination
-        let dst_uri = format!(
-            "{}://{}:{}",
-            if https { "https" } else { "http" },
-            host,
-            port
-        )
-        .parse::<Uri>()
-        .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
-
+    async fn connect_target(
+        proxy: &Intercepted,
+        dst_uri: Uri,
+        http_connector: &mut crate::connect::HttpConnector,
+        admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
+    ) -> Result<TcpStream, SocksProxyError> {
+        let mut connector = http_connector.clone().with_socket_admission(admission);
         // TODO: can `Scheme::from_static()` be const fn, compare with a SOCKS5 constant?
         match proxy.uri().scheme_str() {
             Some("socks4") | Some("socks4a") => {
-                let mut svc = SocksV4::new(proxy_uri, http_connector);
+                let mut svc = SocksV4::new(proxy.uri().clone(), &mut connector);
                 let stream = Service::call(&mut svc, dst_uri)
                     .await
-                    .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
+                    .map_err(|error| match error.into_connection_error() {
+                        Ok(cause) => SocksProxyError::SocksConnect(super::ConnectError::wrap(
+                            super::ConnectStage::Dial,
+                            Some(proxy.uri().clone()),
+                            cause.into(),
+                        )),
+                        Err(error) => SocksProxyError::SocksConnect(error.into()),
+                    })?;
                 Ok(stream.into_inner())
             }
             Some("socks5") | Some("socks5h") => {
                 let mut svc = if let Some((username, password)) = proxy.raw_auth() {
-                    SocksV5::new(proxy_uri, http_connector)
+                    SocksV5::new(proxy.uri().clone(), &mut connector)
                         .with_auth(username.to_string(), password.to_string())
                 } else {
-                    SocksV5::new(proxy_uri, http_connector)
+                    SocksV5::new(proxy.uri().clone(), &mut connector)
                 };
                 let stream = Service::call(&mut svc, dst_uri)
                     .await
-                    .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
+                    .map_err(|error| match error.into_connection_error() {
+                        Ok(cause) => SocksProxyError::SocksConnect(super::ConnectError::wrap(
+                            super::ConnectStage::Dial,
+                            Some(proxy.uri().clone()),
+                            cause.into(),
+                        )),
+                        Err(error) => SocksProxyError::SocksConnect(error.into()),
+                    })?;
                 Ok(stream.into_inner())
             }
             _ => unreachable!(),

@@ -160,6 +160,7 @@ impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
 struct Config {
     // NOTE: When adding a new field, update `fmt::Debug for ClientBuilder`
     accepts: Accepts,
+    executor: Exec,
     headers: HeaderMap,
     #[cfg(feature = "__tls")]
     hostname_verification: bool,
@@ -173,6 +174,8 @@ struct Config {
     connection_verbose: bool,
     pool_idle_timeout: Option<Duration>,
     pool_max_idle_per_host: usize,
+    pool_max_idle_total: Option<usize>,
+    socket_admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
     tcp_keepalive: Option<Duration>,
     tcp_keepalive_interval: Option<Duration>,
     tcp_keepalive_retries: Option<u32>,
@@ -184,6 +187,7 @@ struct Config {
     auto_sys_proxy: bool,
     redirect_policy: redirect::Policy,
     retry_policy: crate::retry::Builder,
+    retry_canceled_requests: bool,
     referer: bool,
     read_timeout: Option<Duration>,
     timeout: Option<Duration>,
@@ -219,6 +223,10 @@ struct Config {
     http2_max_frame_size: Option<u32>,
     #[cfg(feature = "http2")]
     http2_max_header_list_size: Option<u32>,
+    #[cfg(feature = "http2")]
+    http2_discard_informational_responses: bool,
+    #[cfg(feature = "http2")]
+    http2_max_submissions: Option<usize>,
     #[cfg(feature = "http2")]
     http2_keep_alive_interval: Option<Duration>,
     #[cfg(feature = "http2")]
@@ -268,6 +276,7 @@ struct Config {
     unix_socket: Option<Arc<std::path::Path>>,
     #[cfg(target_os = "windows")]
     windows_named_pipe: Option<Arc<std::ffi::OsStr>>,
+    dialer: Option<crate::connect::Dialer>,
 }
 
 impl Default for ClientBuilder {
@@ -276,7 +285,37 @@ impl Default for ClientBuilder {
     }
 }
 
+type BoxSendFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+// Match hyper-util's erased executor storage while keeping it cloneable.
+#[derive(Clone)]
+struct Exec(Arc<dyn hyper::rt::Executor<BoxSendFuture> + Send + Sync>);
+
+impl hyper::rt::Executor<BoxSendFuture> for Exec {
+    fn execute(&self, future: BoxSendFuture) {
+        self.0.execute(future);
+    }
+}
+
+impl fmt::Debug for Exec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Executor").finish()
+    }
+}
+
 impl ClientBuilder {
+    /// Sets the executor for the HTTP client's background connection and pool tasks.
+    ///
+    /// The default is Hyper's Tokio executor. This has the same bound as
+    /// `hyper_util::client::legacy::Client::builder`.
+    pub fn executor<E>(mut self, executor: E) -> Self
+    where
+        E: hyper::rt::Executor<BoxSendFuture> + Send + Sync + Clone + 'static,
+    {
+        self.config.executor = Exec(Arc::new(executor));
+        self
+    }
+
     /// Constructs a new `ClientBuilder`.
     ///
     /// This is the same as `Client::builder()`.
@@ -288,6 +327,7 @@ impl ClientBuilder {
             config: Config {
                 error: None,
                 accepts: Accepts::default(),
+                executor: Exec(Arc::new(hyper_util::rt::TokioExecutor::new())),
                 headers,
                 #[cfg(feature = "__tls")]
                 hostname_verification: true,
@@ -301,6 +341,8 @@ impl ClientBuilder {
                 connection_verbose: false,
                 pool_idle_timeout: Some(Duration::from_secs(90)),
                 pool_max_idle_per_host: usize::MAX,
+                pool_max_idle_total: None,
+                socket_admission: None,
                 tcp_keepalive: Some(Duration::from_secs(15)),
                 tcp_keepalive_interval: Some(Duration::from_secs(15)),
                 tcp_keepalive_retries: Some(3),
@@ -310,6 +352,7 @@ impl ClientBuilder {
                 auto_sys_proxy: true,
                 redirect_policy: redirect::Policy::default(),
                 retry_policy: crate::retry::Builder::default(),
+                retry_canceled_requests: true,
                 referer: true,
                 read_timeout: None,
                 timeout: None,
@@ -347,6 +390,10 @@ impl ClientBuilder {
                 http2_max_frame_size: None,
                 #[cfg(feature = "http2")]
                 http2_max_header_list_size: None,
+                #[cfg(feature = "http2")]
+                http2_discard_informational_responses: false,
+                #[cfg(feature = "http2")]
+                http2_max_submissions: None,
                 #[cfg(feature = "http2")]
                 http2_keep_alive_interval: None,
                 #[cfg(feature = "http2")]
@@ -394,6 +441,7 @@ impl ClientBuilder {
                 unix_socket: None,
                 #[cfg(target_os = "windows")]
                 windows_named_pipe: None,
+                dialer: None,
             },
         }
     }
@@ -755,34 +803,40 @@ impl ClientBuilder {
                             ));
                         }
 
-                        let verifier = if config.root_certs.is_empty() {
-                            rustls_platform_verifier::Verifier::new(provider)
-                                .map_err(crate::error::builder)?
-                        } else {
-                            #[cfg(any(
-                                all(unix, not(target_os = "android")),
-                                target_os = "windows"
-                            ))]
-                            {
-                                rustls_platform_verifier::Verifier::new_with_extra_roots(
-                                    crate::tls::rustls_der(config.root_certs)?,
-                                    provider,
-                                )
-                                .map_err(crate::error::builder)?
-                            }
+                        // The default trust loads the platform's roots at the
+                        // first certificate check, not here: a client that never
+                        // makes a TLS connection never needs them. Supplied roots
+                        // are still validated here, together with the platform's.
+                        let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+                            if config.root_certs.is_empty() {
+                                Arc::new(crate::tls::LazyPlatformVerifier::new(provider.clone()))
+                            } else {
+                                #[cfg(any(
+                                    all(unix, not(target_os = "android")),
+                                    target_os = "windows"
+                                ))]
+                                {
+                                    Arc::new(
+                                        rustls_platform_verifier::Verifier::new_with_extra_roots(
+                                            crate::tls::rustls_der(config.root_certs)?,
+                                            provider.clone(),
+                                        )
+                                        .map_err(crate::error::builder)?,
+                                    )
+                                }
 
-                            #[cfg(not(any(
-                                all(unix, not(target_os = "android")),
-                                target_os = "windows"
-                            )))]
-                            return Err(crate::error::builder(
-                                "rustls-platform-verifier could not load extra certs",
-                            ));
-                        };
+                                #[cfg(not(any(
+                                    all(unix, not(target_os = "android")),
+                                    target_os = "windows"
+                                )))]
+                                return Err(crate::error::builder(
+                                    "rustls-platform-verifier could not load extra certs",
+                                ));
+                            };
 
                         config_builder
                             .dangerous()
-                            .with_custom_certificate_verifier(Arc::new(verifier))
+                            .with_custom_certificate_verifier(verifier)
                     } else {
                         if config.crls.is_empty() {
                             config_builder.with_root_certificates(crate::tls::rustls_store(
@@ -937,9 +991,11 @@ impl ClientBuilder {
         connector_builder.set_unix_socket(config.unix_socket);
         #[cfg(target_os = "windows")]
         connector_builder.set_windows_named_pipe(config.windows_named_pipe.clone());
+        connector_builder.set_dialer(config.dialer.clone());
+        connector_builder.set_socket_admission(config.socket_admission.clone());
 
-        let mut builder =
-            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
+        let mut builder = hyper_util::client::legacy::Client::builder(config.executor);
+        builder.retry_canceled_requests(config.retry_canceled_requests);
         #[cfg(feature = "http2")]
         {
             if matches!(config.http_version_pref, HttpVersionPref::Http2) {
@@ -961,6 +1017,12 @@ impl ClientBuilder {
             if let Some(http2_max_frame_size) = config.http2_max_frame_size {
                 builder.http2_max_frame_size(http2_max_frame_size);
             }
+            builder.http2_discard_informational_responses(
+                config.http2_discard_informational_responses,
+            );
+            if let Some(max) = config.http2_max_submissions {
+                builder.http2_max_submissions(max);
+            }
             if let Some(http2_max_header_list_size) = config.http2_max_header_list_size {
                 builder.http2_max_header_list_size(http2_max_header_list_size);
             }
@@ -979,6 +1041,7 @@ impl ClientBuilder {
         builder.pool_timer(hyper_util::rt::TokioTimer::new());
         builder.pool_idle_timeout(config.pool_idle_timeout);
         builder.pool_max_idle_per_host(config.pool_max_idle_per_host);
+        builder.pool_max_idle_total(config.pool_max_idle_total);
 
         if config.http09_responses {
             builder.http09_responses(true);
@@ -1406,10 +1469,25 @@ impl ClientBuilder {
 
     /// Set a request retry policy.
     ///
-    /// Default behavior is to retry protocol NACKs.
+    /// Default behavior is to retry protocol NACKs. This is separate from the
+    /// connection retry controlled by [`ClientBuilder::retry_canceled_requests`].
+    /// To disable both layers, use `retry(retry::never())` and
+    /// `retry_canceled_requests(false)`.
     // XXX: accept an `impl retry::IntoPolicy` instead?
     pub fn retry(mut self, policy: crate::retry::Builder) -> ClientBuilder {
         self.config.retry_policy = policy;
+        self
+    }
+
+    /// Retry requests that never started on an idle, reused connection.
+    ///
+    /// Default is `true`, matching hyper-util. Set this to `false` when the
+    /// caller owns resends. This also disables hyper-util's closed-checkout
+    /// retry, and is independent of [`ClientBuilder::retry`]. The returned
+    /// error retains hyper-util's unstarted-on-reused-connection fact in its
+    /// source chain.
+    pub fn retry_canceled_requests(mut self, enable: bool) -> ClientBuilder {
+        self.config.retry_canceled_requests = enable;
         self
     }
 
@@ -1503,11 +1581,32 @@ impl ClientBuilder {
         self
     }
 
+    /// Set admission at each TCP socket opener.
+    ///
+    /// The callback's guard stays with the connected transport through direct,
+    /// TLS, CONNECT and SOCKS paths. Each SOCKS address dial admits separately;
+    /// admission refusal stops fallback. Custom dialers and local transports
+    /// bypass TCP admission and carry their own transport ownership.
+    /// Default is `None`.
+    pub fn socket_admission(
+        mut self,
+        admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
+    ) -> ClientBuilder {
+        self.config.socket_admission = admission;
+        self
+    }
+
     /// Sets the maximum idle connection per host allowed in the pool.
     ///
     /// Default is `usize::MAX` (no limit).
     pub fn pool_max_idle_per_host(mut self, max: usize) -> ClientBuilder {
         self.config.pool_max_idle_per_host = max;
+        self
+    }
+
+    /// Set the total number of cached senders across connection keys.
+    pub fn pool_max_idle_total(mut self, max: usize) -> ClientBuilder {
+        self.config.pool_max_idle_total = Some(max);
         self
     }
 
@@ -1631,6 +1730,20 @@ impl ClientBuilder {
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_max_frame_size(mut self, sz: impl Into<Option<u32>>) -> ClientBuilder {
         self.config.http2_max_frame_size = sz.into();
+        self
+    }
+
+    /// Discard validated informational heads on HTTP/2 connections.
+    #[cfg(feature = "http2")]
+    pub fn http2_discard_informational_responses(mut self, enabled: bool) -> ClientBuilder {
+        self.config.http2_discard_informational_responses = enabled;
+        self
+    }
+
+    /// Set the local limit for HTTP/2 submissions per physical connection.
+    #[cfg(feature = "http2")]
+    pub fn http2_max_submissions(mut self, max: usize) -> ClientBuilder {
+        self.config.http2_max_submissions = Some(max);
         self
     }
 
@@ -1813,6 +1926,50 @@ impl ClientBuilder {
     }
 
     // Alt Transports
+
+    /// Set that every connection's byte stream comes from `dial`, which
+    /// receives the request URI (scheme, host and port) and opens a stream to
+    /// it in place of a TCP connection: through an SSH channel, for example, as
+    /// Go's `Transport.DialContext` allows.
+    ///
+    /// If a request URI uses the `https` scheme, TLS will still be used over
+    /// the dialed stream, with this client's TLS configuration.
+    ///
+    /// # Note
+    ///
+    /// This option is not compatible with any of the TCP or Proxy options.
+    /// Setting this will ignore all those options previously set, and local
+    /// transports. DNS resolution is the dialer's.
+    pub fn dialer<F, Fut, S>(mut self, dial: F) -> ClientBuilder
+    where
+        F: Fn(Uri) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::io::Result<S>> + Send + 'static,
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        self.config.dialer = Some(crate::connect::Dialer::new(dial));
+        self
+    }
+
+    /// Supply a raw stream, forwarding-proxy flag, clonable connection metadata
+    /// and remaining transport budget. Replaces TCP, DNS and proxy options like
+    /// [`Self::dialer`]; origin TLS and ALPN still run over the supplied stream.
+    ///
+    /// The callback receives the configured connect timeout. It owns transport
+    /// time accounting and may exclude caller acquisition waits. A finite
+    /// remainder must not exceed its input; `None` must remain `None`. Origin
+    /// TLS uses only the remainder, including zero. The callback is not wrapped
+    /// by reqwest's connect timeout; explicit connector layers keep their own
+    /// contracts. Dropping the connect future cancels the callback normally.
+    pub fn dialer_with_info<F, Fut, S, T>(mut self, dial: F) -> ClientBuilder
+    where
+        F: Fn(Uri, Option<Duration>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::io::Result<(S, bool, T, Option<Duration>)>> + Send + 'static,
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+        T: Clone + Send + Sync + 'static,
+    {
+        self.config.dialer = Some(crate::connect::Dialer::with_info(dial));
+        self
+    }
 
     /// Set that all connections will use this Unix socket.
     ///
@@ -2640,6 +2797,25 @@ impl Client {
             Ok(uri) => uri,
             _ => return Pending::new_err(error::url_invalid_uri(url)),
         };
+        let uri = match extensions.get::<super::request::ExactTarget>() {
+            None => uri,
+            Some(super::request::ExactTarget(target)) => {
+                let mut parts = uri.into_parts();
+                parts.path_and_query = match target.parse() {
+                    Ok(target) => Some(target),
+                    Err(_) => return Pending::new_err(error::url_invalid_uri(url)),
+                };
+                match Uri::from_parts(parts) {
+                    Ok(uri) => uri,
+                    Err(_) => return Pending::new_err(error::url_invalid_uri(url)),
+                }
+            }
+        };
+        let request_guard = extensions.get::<hyper::ext::RequestGuard>().cloned();
+        let connection_guard = extensions.get::<super::request::ConnectionGuard>().cloned();
+        let connection_admission = extensions
+            .get::<hyper_util::client::legacy::connect::ConnectionAdmission>()
+            .cloned();
 
         let body = body.unwrap_or_else(Body::empty);
 
@@ -2656,12 +2832,40 @@ impl Client {
             http::Version::HTTP_3 if self.inner.h3_client.is_some() => {
                 let mut req = builder.body(body).expect("valid request parts");
                 *req.headers_mut() = headers.clone();
+                if connection_guard.is_some() || connection_admission.is_some() {
+                    return Pending::new_err(error::request(
+                        "connection admission is not supported for HTTP/3",
+                    ));
+                }
+                if let Some(Err(error)) = request_guard.as_ref().map(|guard| guard.check()) {
+                    return Pending::new_err(error::request(error));
+                }
                 let mut h3 = self.inner.h3_client.as_ref().unwrap().clone();
                 ResponseFuture::H3(h3.call(req))
             }
             _ => {
                 let mut req = builder.body(body).expect("valid request parts");
                 *req.headers_mut() = headers.clone();
+                if let Some(admission) = connection_admission {
+                    req.extensions_mut().insert(admission);
+                }
+                if let Some(policy) = connection_guard {
+                    let capture = hyper_util::client::legacy::connect::capture_connection(&mut req);
+                    req.extensions_mut()
+                        .insert(hyper::ext::RequestGuard::new(move || {
+                            let metadata = capture.connection_metadata();
+                            let selected = metadata.as_ref().ok_or_else(|| {
+                                std::io::Error::other("selected connection metadata is missing")
+                            })?;
+                            (policy.0)(selected)?;
+                            if let Some(guard) = &request_guard {
+                                guard.check()?;
+                            }
+                            Ok::<_, crate::error::BoxError>(())
+                        }));
+                } else if let Some(guard) = request_guard {
+                    req.extensions_mut().insert(guard);
+                }
                 let mut hyper = self.inner.hyper.clone();
                 ResponseFuture::Default(hyper.call(req))
             }
@@ -2804,6 +3008,8 @@ impl Config {
         }
 
         f.field("accepts", &self.accepts);
+        f.field("executor", &self.executor);
+        f.field("socket_admission", &self.socket_admission);
 
         if !self.proxies.is_empty() {
             f.field("proxies", &self.proxies);
@@ -2926,6 +3132,10 @@ impl Config {
         #[cfg(unix)]
         if let Some(ref p) = self.unix_socket {
             f.field("unix_socket", p);
+        }
+
+        if self.dialer.is_some() {
+            f.field("dialer", &true);
         }
     }
 }

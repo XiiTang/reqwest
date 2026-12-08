@@ -41,6 +41,20 @@ type TcpTransport = hyper_util::client::legacy::connect::OwnedTransport<tokio::n
 
 pub(crate) type HttpConnector = hyper_util::client::legacy::connect::HttpConnector<DynResolver>;
 
+/// The TCP transport type every route carries, the type a supplied dialer
+/// also returns. A dialed socket carries no guard of its own.
+fn owned_tcp(
+    http: HttpConnector,
+) -> tower::util::MapResponse<
+    HttpConnector,
+    fn(TokioIo<tokio::net::TcpStream>) -> TokioIo<TcpTransport>,
+> {
+    fn own(io: TokioIo<tokio::net::TcpStream>) -> TokioIo<TcpTransport> {
+        TokioIo::new(TcpTransport::new(io.into_inner(), ()))
+    }
+    tower::ServiceExt::map_response(http, own as fn(_) -> _)
+}
+
 #[derive(Clone)]
 pub(crate) enum Connector {
     // base service, with or without an embedded timeout
@@ -111,7 +125,6 @@ pub(crate) struct ConnectorBuilder {
     #[cfg(target_os = "windows")]
     windows_named_pipe: Option<Arc<std::ffi::OsStr>>,
     dialer: Option<Dialer>,
-    socket_admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
 }
 
 impl ConnectorBuilder {
@@ -139,7 +152,6 @@ where {
             #[cfg(target_os = "windows")]
             windows_named_pipe: self.windows_named_pipe,
             dialer: self.dialer,
-            socket_admission: self.socket_admission,
         };
 
         if base_service.dialer.is_some() && !base_service.proxies.is_empty() {
@@ -259,7 +271,6 @@ where {
             #[cfg(target_os = "windows")]
             windows_named_pipe: None,
             dialer: None,
-            socket_admission: None,
         }
     }
 
@@ -374,7 +385,6 @@ where {
             #[cfg(target_os = "windows")]
             windows_named_pipe: None,
             dialer: None,
-            socket_admission: None,
         }
     }
 
@@ -454,7 +464,6 @@ where {
             #[cfg(target_os = "windows")]
             windows_named_pipe: None,
             dialer: None,
-            socket_admission: None,
         }
     }
 
@@ -526,13 +535,6 @@ where {
         self.windows_named_pipe = pipe;
     }
 
-    pub(crate) fn set_socket_admission(
-        &mut self,
-        admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
-    ) {
-        self.socket_admission = admission;
-    }
-
     pub(crate) fn set_dialer(&mut self, dialer: Option<Dialer>) {
         self.dialer = dialer;
     }
@@ -567,7 +569,6 @@ pub(crate) struct ConnectorService {
     windows_named_pipe: Option<Arc<std::ffi::OsStr>>,
     /// If set, this takes priority over every other transport.
     dialer: Option<Dialer>,
-    socket_admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
 }
 
 #[derive(Clone)]
@@ -630,7 +631,6 @@ impl ConnectorService {
                         &self.resolver,
                         http,
                         self.socks_timeout,
-                        self.socket_admission.clone(),
                     )
                     .await
                     .map_err(&attribute)?;
@@ -663,7 +663,6 @@ impl ConnectorService {
                         &self.resolver,
                         http,
                         self.socks_timeout,
-                        self.socket_admission.clone(),
                     )
                     .await
                     .map_err(&attribute)?;
@@ -696,7 +695,6 @@ impl ConnectorService {
                     &self.resolver,
                     http,
                     self.socks_timeout,
-                    self.socket_admission.clone(),
                 )
                 .await
                 .map_err(&attribute)?;
@@ -717,7 +715,6 @@ impl ConnectorService {
             resolver,
             http,
             self.socks_timeout,
-            self.socket_admission.clone(),
         )
         .await
         .map(|tcp| Conn {
@@ -733,7 +730,7 @@ impl ConnectorService {
         match self.inner {
             #[cfg(not(feature = "__tls"))]
             Inner::Http(http) => {
-                let mut http = http.with_socket_admission(self.socket_admission.clone());
+                let mut http = owned_tcp(http);
                 let io = http.call(dst).await.map_err(|error| {
                     ConnectError::wrap(ConnectStage::Dial, proxy.clone(), error.into())
                 })?;
@@ -757,7 +754,7 @@ impl ConnectorService {
                 let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
                 let http = hyper_tls::HttpsConnector::from((
                     Attributed::new(
-                        http.with_socket_admission(self.socket_admission.clone()),
+                        owned_tcp(http),
                         ConnectStage::Dial,
                         proxy.clone(),
                     ),
@@ -813,7 +810,7 @@ impl ConnectorService {
 
                 let http = hyper_rustls::HttpsConnector::from((
                     Attributed::new(
-                        http.with_socket_admission(self.socket_admission.clone()),
+                        owned_tcp(http),
                         ConnectStage::Dial,
                         proxy.clone(),
                     ),
@@ -1060,8 +1057,7 @@ impl ConnectorService {
                     let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
                     let inner = hyper_tls::HttpsConnector::from((
                         Attributed::new(
-                            http.clone()
-                                .with_socket_admission(self.socket_admission.clone()),
+                            owned_tcp(http.clone()),
                             ConnectStage::Dial,
                             Some(proxy_dst.clone()),
                         ),
@@ -1131,9 +1127,7 @@ impl ConnectorService {
                     use tokio_rustls::TlsConnector as RustlsConnector;
 
                     log::trace!("tunneling HTTPS over proxy");
-                    let http = http
-                        .clone()
-                        .with_socket_admission(self.socket_admission.clone());
+                    let http = owned_tcp(http.clone());
                     let inner = hyper_rustls::HttpsConnector::from((
                         Attributed::new(http, ConnectStage::Dial, Some(proxy_dst.clone())),
                         tls_proxy.clone(),
@@ -2494,7 +2488,6 @@ mod socks {
         resolver: &crate::dns::DynResolver,
         http_connector: &mut crate::connect::HttpConnector,
         timeout: Option<std::time::Duration>,
-        admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
     ) -> Result<TcpStream, SocksProxyError> {
         let started = tokio::time::Instant::now();
         let https = dst.scheme() == Some(&Scheme::HTTPS);
@@ -2550,12 +2543,11 @@ mod socks {
             .parse::<Uri>()
             .map_err(|e| SocksProxyError::SocksConnect(e.into()))?;
             if count == 1 {
-                return connect_target(&proxy, uri, http_connector, admission.clone()).await;
+                return connect_target(&proxy, uri, http_connector).await;
             }
             let Some(budget) = budget else {
-                match connect_target(&proxy, uri, http_connector, admission.clone()).await {
+                match connect_target(&proxy, uri, http_connector).await {
                     Ok(stream) => return Ok(stream),
-                    Err(error) if crate::error::is_admission_refusal(&error) => return Err(error),
                     Err(error) => {
                         last = Some(error);
                         continue;
@@ -2564,12 +2556,11 @@ mod socks {
             };
             match tokio::time::timeout(
                 budget,
-                connect_target(&proxy, uri, http_connector, admission.clone()),
+                connect_target(&proxy, uri, http_connector),
             )
             .await
             {
                 Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(error)) if crate::error::is_admission_refusal(&error) => return Err(error),
                 Ok(Err(error)) => last = Some(error),
                 Err(_) => {
                     last = Some(SocksProxyError::SocksConnect(
@@ -2589,9 +2580,8 @@ mod socks {
         proxy: &Intercepted,
         dst_uri: Uri,
         http_connector: &mut crate::connect::HttpConnector,
-        admission: Option<hyper_util::client::legacy::connect::SocketAdmission>,
     ) -> Result<TcpStream, SocksProxyError> {
-        let mut connector = http_connector.clone().with_socket_admission(admission);
+        let mut connector = super::owned_tcp(http_connector.clone());
         // TODO: can `Scheme::from_static()` be const fn, compare with a SOCKS5 constant?
         match proxy.uri().scheme_str() {
             Some("socks4") | Some("socks4a") => {

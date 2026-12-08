@@ -1,6 +1,7 @@
 # Boundless transport patch
 
-Based on upstream `v0.13.4` (`11489b34eda6d32b15ad4033e62beba2ee401350`).
+Based on upstream `v0.13.5` (`de55373`), rebuilt from the `v0.13.4` patch set
+(`436d792`).
 Retain upstream history and licenses; keep application behavior outside this fork.
 
 ## Caller-supplied HTTP executor (2026-10-15)
@@ -158,37 +159,18 @@ with the enabled feature set passes on macOS arm64, Rust 1.98.1:
 clippy exits 101 with the original base's diagnostics, with no suppression or independent
 repair. The W7a patch is carried independently of W4a completion forwarding.
 
-## W17b socket admission across routes
+## W17b owned transports across routes
 
-Selective port of e6a5fcdc onto 20a8b818: socket_admission and owning
-transports through direct TCP, native-TLS/rustls, plain forwarding, CONNECT
-and SOCKS. No pool total, PoolLimit or conditional CompletionSink forwarding.
-The pinned retry opt-out and CONNECT behavior remain. The one refusal
-classifier extracts the original connector failure through SOCKS and stops
-local-target fallback/retry, including timeout-wrapped attempts; unmarked
-native DNS/connect errors retain upstream fallback. The local-target DNS
-iterator now stays alive through candidate use rather than being consumed
-while making target strings.
-
-Compared upstream de553734 connect/retry ownership and the current pin:
-failed/cancelled dials and TLS handshakes still dispose their native IO;
-OwnedTransport follows successful extraction so adapter/request/pool entry
-destruction cannot return a live socket's admission. No retry or timeout
-policy is added. Regression port tests/socket_ownership.rs; this port's test
-execution is pending. Boundless covers account/DNS route effects.
-
-W17b port validation on macOS arm64 with consumer Rust 1.97.0 and matching
-hyper-util/hyper/h2: all four socket-ownership tests pass (exit 0), covering
-direct/native-TLS/rustls, plain/TLS proxies, CONNECT, SOCKS extraction and
-per-attempt admission, terminal refusal/custom retry, and a supplied channel
-dialer. Strict library/tests Clippy exits 101 (21 library and 25 library-test
-diagnostics): existing cfg/attribute style, constructor argument counts,
-large enums, old io::Error constructors, lifetimes, cloning/copy and test style.
-The initial test-target diagnostics included the port's classifier after the
-existing test module; it is now placed before that module. The remaining
-constructor signatures, one-condition cfg and diagnostic expressions are
-present at base 20a8b818. No unrelated repair or lint suppression is included.
-
+The builder's `socket_admission` and the connector's per-socket admission are
+removed: Boundless never set them. Owned transports stay: a connected
+transport keeps its owner through direct TCP, native-TLS/rustls, plain
+forwarding, CONNECT and SOCKS, and a supplied dialer's `OwnedTransport` keeps
+its guard until the connection closes. With admission gone, SOCKS local-target
+fallback and the retry policy treat every connect failure as upstream does;
+the local-target DNS iterator still stays alive through candidate use.
+`tests/socket_ownership.rs` keeps the supplied-dialer case, which checks that
+the dialer's guard lives as long as the connection; the three cases that
+exercised admission itself are retired with it.
 
 ## W5-D8: returned error and received reply fidelity
 

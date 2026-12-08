@@ -311,3 +311,13 @@ Require hyper-util 0.1.21 in both normal and test dependencies. Run the
 executor, dialer, dialer-info, socket-ownership, selected SOCKS addresses,
 proxy TLS, dispatch-guard and exact-target regressions with the paired
 Boundless h2, Hyper, and hyper-util sources.
+
+## Tests that depend on a public server
+
+`tests/badssl.rs` `test_badssl_self_signed` and `test_badssl_modern` connect to
+self-signed.badssl.com and mozilla-modern.badssl.com. With rustls 0.23.48 and
+reqwest's default aws-lc-rs provider, the ClientHello offers a post-quantum key
+share first, and those servers sometimes close the handshake ("tls handshake
+eof"); with rustls 0.23.46 they pass. Browsers send the same key share, so this
+is the servers' behaviour, not a regression of these patches. A failure of
+these two tests alone does not block a fork update.

@@ -41,14 +41,14 @@ type TcpTransport = hyper_util::client::legacy::connect::OwnedTransport<tokio::n
 
 pub(crate) type HttpConnector = hyper_util::client::legacy::connect::HttpConnector<DynResolver>;
 
-/// The TCP transport type every route carries, the type a supplied dialer
-/// also returns. A dialed socket carries no guard of its own.
-fn owned_tcp(
-    http: HttpConnector,
-) -> tower::util::MapResponse<
+type OwnedTcpConnector = tower::util::MapResponse<
     HttpConnector,
     fn(TokioIo<tokio::net::TcpStream>) -> TokioIo<TcpTransport>,
-> {
+>;
+
+/// The TCP transport type every route carries, the type a supplied dialer
+/// also returns. A dialed socket carries no guard of its own.
+fn owned_tcp(http: HttpConnector) -> OwnedTcpConnector {
     fn own(io: TokioIo<tokio::net::TcpStream>) -> TokioIo<TcpTransport> {
         TokioIo::new(TcpTransport::new(io.into_inner(), ()))
     }

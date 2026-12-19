@@ -76,3 +76,43 @@ async fn dispatch_guard_refuses_before_sending_and_permits_when_valid() {
         .unwrap();
     assert_eq!(received.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn trailer_offer_is_marked_per_request_on_one_connection() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut socket = BufReader::new(socket);
+        for marked in [true, false] {
+            let mut offers = Vec::new();
+            let mut options = Vec::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("te") {
+                        offers.push(value.trim().to_owned());
+                    } else if name.eq_ignore_ascii_case("connection") {
+                        options.extend(value.split(',').map(|s| s.trim().to_ascii_lowercase()));
+                    }
+                }
+            }
+            assert_eq!(offers, ["trailers"]);
+            assert_eq!(options.iter().filter(|s| *s == "te").count(), usize::from(marked));
+            socket.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx").await.unwrap();
+        }
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for marked in [true, false] {
+        let request = client.get(&url).header("te", "trailers");
+        let request = if marked { request.relay_trailers() } else { request };
+        assert_eq!(request.send().await.unwrap().bytes().await.unwrap(), "x");
+    }
+    peer.await.unwrap();
+}

@@ -2828,6 +2828,9 @@ impl Client {
             _ => {
                 let mut req = builder.body(body).expect("valid request parts");
                 *req.headers_mut() = headers.clone();
+                if let Some(marker) = extensions.get::<hyper::ext::RelayTrailers>() {
+                    req.extensions_mut().insert(*marker);
+                }
                 if let Some(admission) = connection_admission {
                     req.extensions_mut().insert(admission);
                 }

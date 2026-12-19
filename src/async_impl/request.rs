@@ -192,6 +192,15 @@ impl RequestBuilder {
         self
     }
 
+    /// Nominate this request's relayed TE trailers offer in Connection
+    /// when the selected transport writes an HTTP/1.1 request.
+    pub fn relay_trailers(mut self) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            req.extensions_mut().insert(hyper::ext::RelayTrailers);
+        }
+        self
+    }
+
     /// Await admission of this request's selected connection before dispatch.
     /// Refusal is unsent, preserves its source and is never retried. The callback
     /// runs in the request future; cancellation releases the normal pool lease.

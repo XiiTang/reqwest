@@ -332,3 +332,12 @@ connect timeout. Upstream v0.13.5 fails them the same way on such a host.
 - `tests/timeouts.rs` `connect_timeout_blocking_request`: the blocking client's stalled connect must end as a timeout.
 - `tests/connector_layers.rs` `non_op_layer_with_timeout`: a stalled connect through a no-op layer must end as a connect timeout.
 - `tests/connector_layers.rs` `with_connect_timeout_layer_never_returning`: a stalled connect under a timeout layer must end as a connect timeout.
+
+## Request-local relay trailer capability
+
+Boundless src/host/http.rs uses RequestBuilder::relay_trailers only for a
+forwarded offer. Pass the extension to Hyper so only its HTTP/1.1 encoder
+adds the connection option after negotiation. This keeps ordinary requests
+under caller control and avoids losing TE on HTTP/2.
+trailer_offer_is_marked_per_request_on_one_connection checks both requests
+on a single accepted socket.

@@ -312,26 +312,49 @@ executor, dialer, dialer-info, socket-ownership, selected SOCKS addresses,
 proxy TLS, dispatch-guard and exact-target regressions with the paired
 Boundless h2, Hyper, and hyper-util sources.
 
+## Connector test and lint maintenance
+
+Boundless src/host/http.rs relies on the connector's TLS error reporting and
+socket ownership. With rustls 0.23.48, constructing the ring provider emits a
+deprecation warning because it lacks post-quantum key exchange. Library tests
+deny warnings. Keep the test provider fixed and allow the warning only at its
+construction in src/connect_error.rs and the dialer, dialer_info, lazy_trust,
+proxy_tls and socket_ownership integration tests. Run those tests and
+rustls_keeps_lower_ready_call_and_its_own_handshake_errors with rustls enabled.
+Production provider selection is unchanged.
+
+Clippy flagged the return type of owned_tcp for type_complexity.
+OwnedTcpConnector names the same tower::util::MapResponse in src/connect.rs.
+The mapping and ownership transfer stay unchanged. Check the socket_ownership
+tests and run Clippy with warnings denied on the library and test targets
+using the paired connector dependencies. A test pass alone establishes no
+lint result.
+
 ## Tests that depend on a public server or the network
 
-`tests/badssl.rs` `test_badssl_self_signed` and `test_badssl_modern` connect to
-self-signed.badssl.com and mozilla-modern.badssl.com. With rustls 0.23.48 and
-reqwest's default aws-lc-rs provider, the ClientHello offers a post-quantum key
-share first, and those servers sometimes close the handshake ("tls handshake
-eof"); with rustls 0.23.46 they pass. Browsers send the same key share, so this
-is the servers' behaviour, not a regression of these patches. A failure of
-these two tests alone does not block a fork update.
+Compare the actual failure and failing stage with upstream v0.13.5 on the
+same host, network, dependency versions and features before attributing it
+to the environment. No test name by itself exempts a failure.
 
-These tests dial 192.0.2.1:81 (TEST-NET-1) and need that connect to stall until
-its connect timeout; where the network ends it another way, the error is not a
-connect timeout. Upstream v0.13.5 fails them the same way on such a host.
+In tests/badssl.rs, test_badssl_self_signed and test_badssl_modern have
+seen a TLS handshake EOF with rustls 0.23.48 and the default aws-lc-rs
+provider. Both passed with 0.23.46. Both also read the response body and
+check the page title. Investigate failures after handshake separately.
+An expected error without roots and a wrong-host check on native TLS
+cannot establish the cause of either positive test's failure.
 
-- `tests/timeouts.rs` `connect_timeout`: one stalled address must end as a connect timeout.
-- `tests/timeouts.rs` `connect_many_timeout`: two stalled addresses must end as a connect timeout.
-- `tests/timeouts.rs` `connect_many_timeout_succeeds`: the stalled first address must time out so the second, local one answers.
-- `tests/timeouts.rs` `connect_timeout_blocking_request`: the blocking client's stalled connect must end as a timeout.
-- `tests/connector_layers.rs` `non_op_layer_with_timeout`: a stalled connect through a no-op layer must end as a connect timeout.
-- `tests/connector_layers.rs` `with_connect_timeout_layer_never_returning`: a stalled connect under a timeout layer must end as a connect timeout.
+- In tests/timeouts.rs, connect_timeout and, in tests/connector_layers.rs,
+  non_op_layer_with_timeout and with_connect_timeout_layer_never_returning
+  disable proxies and target 192.0.2.1:81. Each requires both is_connect()
+  and is_timeout(). A prompt refusal can prevent that outcome.
+- connect_many_timeout uses 192.0.2.1 and 192.0.2.2 on port 81. It checks
+  both predicates on the returned error. It cannot show two separate stalls.
+- connect_many_timeout_succeeds tests fallback. The explicit URL port is
+  the local listener's port and hyper-util applies it to both addresses.
+  A refusal or timeout at the first address can lead to local success.
+  The assertion requires only a successful send.
+- connect_timeout_blocking_request targets 192.0.2.1:81 with automatic
+  proxy selection enabled and checks only is_timeout().
 
 ## Request-local relay trailer capability
 

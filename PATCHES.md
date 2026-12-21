@@ -385,3 +385,12 @@ depend on this setter.
 Regression: `tests/crypto_provider.rs`, with ring's provider installed as the
 process default. A client given AWS-LC's provider lists X25519MLKEM768 first
 in its ClientHello; a client given none lists no post-quantum group.
+On Linux x86_64 with Rust 1.97.0, `cargo test --no-fail-fast
+--no-default-features --features rustls,socks,http2 --config <consumer
+patches> --test crypto_provider --test proxy_tls --test lazy_trust --test
+dialer --test dialer_info --test executor --test request_target --test
+socket_ownership --test socks_addresses` passes all 20 tests (exit 0), and
+`--lib rustls_keeps_lower_ready_call_and_its_own_handshake_errors` passes,
+with the consumer patches selecting Boundless's pinned rustls `43ef611b`, hyper
+`91b84006`, hyper-util `1af78779`, h2 `6d6e7fba` and rustls-platform-verifier
+`922b2ce8`. Without the patch the explicit-provider test does not build.

@@ -364,3 +364,24 @@ adds the connection option after negotiation. This keeps ordinary requests
 under caller control and avoids losing TE on HTTP/2.
 trailer_offer_is_marked_per_request_on_one_connection checks both requests
 on a single accepted socket.
+
+## Caller-chosen rustls crypto provider
+
+Boundless offers each outbound TLS layer a choice of key exchange: AWS-LC's
+default groups, X25519MLKEM768 first, or only its classical groups. Upstream
+`v0.13.5` builds a rustls client from the process default provider, or from
+the enabled feature's provider when none is installed
+(`src/async_impl/client.rs`, the `TlsBackend::Rustls` arm), so one process
+cannot give two clients different groups. `tls_backend_preconfigured` would
+bypass reqwest's lazy platform verifier, identity and ALPN setup.
+
+`ClientBuilder::tls_crypto_provider(Arc<CryptoProvider>)`, under the rustls
+features, stores a provider in the builder's config. When it is set, the
+rustls arm uses it at the existing provider lookup; when it is not, that
+lookup is unchanged. The HTTPS-proxy config is cloned from the origin config,
+so it uses the same provider. Boundless's Fetch, WebSocket and OAuth clients
+depend on this setter.
+
+Regression: `tests/crypto_provider.rs`, with ring's provider installed as the
+process default. A client given AWS-LC's provider lists X25519MLKEM768 first
+in its ClientHello; a client given none lists no post-quantum group.

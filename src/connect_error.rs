@@ -331,7 +331,8 @@ mod tests {
         backend(|lower| hyper_tls::HttpsConnector::from((lower, tls.clone()))).await;
     }
     /// rustls 0.23.48 deprecates ring's provider for lacking post-quantum key
-    /// exchange; these cases only need a provider, and Boundless keeps ring.
+    /// exchange; these cases only need some provider, and ring is the one the
+    /// fork's tests already depend on.
     #[cfg(feature = "__rustls")]
     #[allow(deprecated)]
     fn ring_provider() -> rustls::crypto::CryptoProvider {

@@ -170,6 +170,8 @@ struct Config {
     tls_sni: bool,
     #[cfg(feature = "__rustls")]
     tls_sslkeylogfile: bool,
+    #[cfg(feature = "__rustls")]
+    tls_crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
     connect_timeout: Option<Duration>,
     connection_verbose: bool,
     pool_idle_timeout: Option<Duration>,
@@ -336,6 +338,8 @@ impl ClientBuilder {
                 tls_sni: true,
                 #[cfg(feature = "__rustls")]
                 tls_sslkeylogfile: false,
+                #[cfg(feature = "__rustls")]
+                tls_crypto_provider: None,
                 connect_timeout: None,
                 connection_verbose: false,
                 pool_idle_timeout: Some(Duration::from_secs(90)),
@@ -762,11 +766,15 @@ impl ClientBuilder {
                         return Err(crate::error::builder("empty supported tls versions"));
                     }
 
-                    // Allow user to have installed a runtime default.
-                    // If not, we ship with _our_ recommended default.
-                    let provider = rustls::crypto::CryptoProvider::get_default()
-                        .map(|arc| arc.clone())
-                        .unwrap_or_else(default_rustls_crypto_provider);
+                    // The provider this builder was given; otherwise allow the
+                    // user to have installed a runtime default, and if not, we
+                    // ship with _our_ recommended default.
+                    let provider = match &config.tls_crypto_provider {
+                        Some(provider) => provider.clone(),
+                        None => rustls::crypto::CryptoProvider::get_default()
+                            .map(|arc| arc.clone())
+                            .unwrap_or_else(default_rustls_crypto_provider),
+                    };
 
                     // Build TLS config
                     let signature_algorithms = provider.signature_verification_algorithms;
@@ -2214,6 +2222,27 @@ impl ClientBuilder {
         self
     }
 
+    /// Builds this client's rustls configuration with `provider`.
+    ///
+    /// Without it, the client uses the process's default provider, if one is
+    /// installed, and otherwise the provider of the enabled `rustls` feature.
+    /// The provider's cipher suites, key exchange groups and signature
+    /// verification algorithms then apply to every connection of the client,
+    /// an HTTPS proxy's included.
+    ///
+    /// # Optional
+    ///
+    /// This requires the `rustls(-...)` Cargo feature enabled.
+    #[cfg(feature = "__rustls")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "rustls")))]
+    pub fn tls_crypto_provider(
+        mut self,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> ClientBuilder {
+        self.config.tls_crypto_provider = Some(provider);
+        self
+    }
+
     /// Set the minimum required TLS version for connections.
     ///
     /// By default, the TLS backend's own default is used.
@@ -3095,6 +3124,10 @@ impl Config {
         #[cfg(feature = "__rustls")]
         {
             f.field("tls_sslkeylogfile", &self.tls_sslkeylogfile);
+
+            if self.tls_crypto_provider.is_some() {
+                f.field("tls_crypto_provider", &true);
+            }
         }
 
         #[cfg(all(feature = "default-tls", feature = "__rustls"))]

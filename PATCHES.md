@@ -394,3 +394,16 @@ socket_ownership --test socks_addresses` passes all 20 tests (exit 0), and
 with the consumer patches selecting Boundless's pinned rustls `43ef611b`, hyper
 `91b84006`, hyper-util `1af78779`, h2 `6d6e7fba` and rustls-platform-verifier
 `922b2ce8`. Without the patch the explicit-provider test does not build.
+
+## HTTP/1 response header case
+
+Expose hyper-util's existing http1_preserve_header_case on the asynchronous
+client builder. The default stays off. Boundless enables it for Fetch so a
+Listener can reproduce surviving field names even after filtering the head.
+The HTTP/1 wire test http1_preserve_header_case_is_opt_in checks both settings
+by passing the response through another Hyper connection. No response value,
+protocol negotiation, retry, error or connection lifecycle rule changes.
+
+The option is absent in upstream v0.13.5 and v0.13.6. Recheck at upgrades
+and remove the switch when upstream exposes equivalent recording. The
+HTTP/1 extension API is tracked in [Hyper #2695](https://github.com/hyperium/hyper/issues/2695).

@@ -588,6 +588,51 @@ async fn close_connection_after_idle_timeout() {
 }
 
 #[tokio::test]
+async fn http1_preserve_header_case_is_opt_in() {
+    use tokio::io::AsyncReadExt;
+
+    for preserve in [false, true] {
+        let origin = server::low_level_with_response(|_, socket| {
+            Box::new(async move {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nX-MiXeD: a\r\nx-Mixed: b\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            })
+        });
+        let builder = Client::builder().no_proxy();
+        let client = if preserve {
+            builder.http1_preserve_header_case()
+        } else {
+            builder
+        }
+        .build()
+        .unwrap();
+        let url = format!("http://{}/", origin.addr());
+        // Hyper consumes its response extension on the second HTTP/1 hop.
+        let proxy = server::http(move |_| {
+            let request = client.get(&url);
+            async move { request.send().await.unwrap().into() }
+        });
+        let mut socket = tokio::net::TcpStream::connect(proxy.addr()).await.unwrap();
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut wire = String::new();
+        socket.read_to_string(&mut wire).await.unwrap();
+        let expected = if preserve {
+            "X-MiXeD: a\r\nx-Mixed: b"
+        } else {
+            "x-mixed: a\r\nx-mixed: b"
+        };
+        assert!(wire.contains(expected), "{wire}");
+    }
+}
+
+#[tokio::test]
 async fn http1_reason_phrase() {
     let server = server::low_level_with_response(|_raw_request, client_socket| {
         Box::new(async move {

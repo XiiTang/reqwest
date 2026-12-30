@@ -209,6 +209,7 @@ struct Config {
     connector_layers: Vec<BoxedConnectorLayer>,
     http_version_pref: HttpVersionPref,
     http09_responses: bool,
+    http1_preserve_header_case: bool,
     http1_title_case_headers: bool,
     http1_allow_obsolete_multiline_headers_in_responses: bool,
     http1_ignore_invalid_headers_in_responses: bool,
@@ -377,6 +378,7 @@ impl ClientBuilder {
                 connector_layers: Vec::new(),
                 http_version_pref: HttpVersionPref::All,
                 http09_responses: false,
+                http1_preserve_header_case: false,
                 http1_title_case_headers: false,
                 http1_allow_obsolete_multiline_headers_in_responses: false,
                 http1_ignore_invalid_headers_in_responses: false,
@@ -1052,6 +1054,7 @@ impl ClientBuilder {
             builder.http09_responses(true);
         }
 
+        builder.http1_preserve_header_case(config.http1_preserve_header_case);
         if config.http1_title_case_headers {
             builder.http1_title_case_headers(true);
         }
@@ -1597,6 +1600,12 @@ impl ClientBuilder {
     /// Set the total number of cached senders across connection keys.
     pub fn pool_max_idle_total(mut self, max: usize) -> ClientBuilder {
         self.config.pool_max_idle_total = Some(max);
+        self
+    }
+
+    /// Record HTTP/1 response field name spellings in the response extensions.
+    pub fn http1_preserve_header_case(mut self) -> ClientBuilder {
+        self.config.http1_preserve_header_case = true;
         self
     }
 
@@ -3038,6 +3047,9 @@ impl Config {
 
         f.field("default_headers", &self.headers);
 
+        if self.http1_preserve_header_case {
+            f.field("http1_preserve_header_case", &true);
+        }
         if self.http1_title_case_headers {
             f.field("http1_title_case_headers", &true);
         }
